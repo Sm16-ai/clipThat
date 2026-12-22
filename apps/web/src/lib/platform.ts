@@ -1,0 +1,116 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type {
+  AudioDeviceInfo,
+  CaptureStatus,
+  DemuxedTracksInfo,
+  EditJobSpec,
+  EditProgressEvent,
+  LocalConfig,
+  UploadQueueStatus,
+} from '../types/api';
+
+export function isTauri(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export const desktop = {
+  async saveSessionToken(token: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('save_session_token', { token });
+  },
+
+  async getSessionToken(): Promise<string | null> {
+    if (!isTauri()) return null;
+    return await invoke<string | null>('get_session_token');
+  },
+
+  async clearSessionToken(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('clear_session_token');
+  },
+
+  async setProfileBranding(appTitle: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('set_profile_branding', { appTitle });
+  },
+
+  async getLocalConfig(): Promise<LocalConfig | null> {
+    if (!isTauri()) return null;
+    return await invoke<LocalConfig>('get_local_config');
+  },
+
+  async saveLocalConfig(config: LocalConfig): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('save_local_config', { config });
+  },
+
+  async listAudioDevices(): Promise<AudioDeviceInfo[]> {
+    if (!isTauri()) return [];
+    return await invoke<AudioDeviceInfo[]>('list_audio_devices');
+  },
+
+  async getCaptureStatus(): Promise<CaptureStatus | null> {
+    if (!isTauri()) return null;
+    return await invoke<CaptureStatus>('get_capture_status');
+  },
+
+  async getUploadQueueStatus(): Promise<UploadQueueStatus | null> {
+    if (!isTauri()) return null;
+    return await invoke<UploadQueueStatus>('get_upload_queue_status');
+  },
+
+  async testFeedbackSound(kind: 'short' | 'long' | 'screenshot' | 'error'): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('test_feedback_sound', { kind });
+  },
+
+  async minimizeWindow(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('window_minimize');
+  },
+
+  async toggleMaximizeWindow(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('window_toggle_maximize');
+  },
+
+  async closeToTray(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('window_close_to_tray');
+  },
+
+  async prepareClipForEditor(mediaId: string, streamUrl: string): Promise<DemuxedTracksInfo> {
+    return await invoke<DemuxedTracksInfo>('prepare_clip_for_editor', {
+      mediaId,
+      streamUrl,
+    });
+  },
+
+  async saveEditedClipToDrive(req: {
+    spec: EditJobSpec;
+    title: string;
+    game_name: string;
+    replace_existing: boolean;
+  }): Promise<string> {
+    return await invoke<string>('save_edited_clip_to_drive', { req });
+  },
+
+  async exportDiscordClip(req: {
+    spec: EditJobSpec;
+    title: string;
+    copy_to_clipboard: boolean;
+  }): Promise<string> {
+    return await invoke<string>('export_discord_clip', { req });
+  },
+
+  async cleanupEditorTemp(mediaId: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('cleanup_editor_temp', { mediaId });
+  },
+
+  async onEditorProgress(cb: (ev: EditProgressEvent) => void): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return await listen<EditProgressEvent>('editor-progress', (event) => cb(event.payload));
+  },
+};
