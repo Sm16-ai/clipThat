@@ -1,0 +1,25 @@
+services:
+  clipthat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: clipthat-server
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      # Bound to localhost by default (ready for Cloudflare Tunnel or Nginx/Caddy reverse proxy)
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/data
+
+  # Décommenter lors de la migration sur le PC portable (RTX 2050) derrière Cloudflare Tunnel :
+  # cloudflared:
+  #   image: cloudflare/cloudflared:latest
+  #   container_name: clipthat-tunnel
+  #   restart: unless-stopped
+  #   command: tunnel --no-autoupdate run
+  #   environment:
+  #     - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+  #   depends_on:
+  #     - clipthat
