@@ -1,0 +1,62 @@
+# PROGRESS — Sm16 / Tm26 Clip That
+
+Suivi strict de l'exécution séquentielle de `SPEC.md` avec portes de validation et checkpoints Git.
+
+---
+
+## Phase 0 : Vérification & Auto-installation de l'environnement Windows
+- [x] Vérifier `git`, `rustc`, `cargo`, `node`, `npm`, `ffmpeg`, compilateur C/C++ et WebView2
+- [x] Installer les outils manquants (`Gyan.FFmpeg`, `OpenJS.NodeJS.LTS`) et persister le `PATH`
+- [x] Initialiser le dépôt Git (`git init`), créer `.gitignore` et `PROGRESS.md`
+- [x] Validation Phase 0 (`rustc --version`, `cargo --version`, `node --version`, `npm --version`, `ffmpeg -version`) + commit `chore(phase-0): setup environment and progress tracker`
+
+## Phase 1 : Monorepo, Contrats Partagés (`crates/shared`) & Base SQLite
+- [ ] Initialiser le workspace Cargo (`crates/shared`, `crates/server`, `crates/capture-engine`) et `apps/web` (Vite + React + TS + Tailwind + Lucide)
+- [ ] Définir tous les DTOs/contrats sérialisables dans `crates/shared` avec tests unitaires
+- [ ] Rédiger les migrations SQLite complètes (`crates/server/migrations/0001_initial.sql`) avec tous les index requis
+- [ ] Validation Phase 1 (`cargo check --workspace`, `cargo test -p shared`) + commit `feat(phase-1): monorepo scaffold, shared contracts, and sqlite schema`
+
+## Phase 2 : Serveur Rust (`crates/server`), Sécurité & Connecteur Google Drive
+- [ ] Implémenter Axum + SQLite WAL + migrations embarquées + seed Argon2id (`Sm16` / `Tm26`, sans route `/register`)
+- [ ] Implémenter auth (cookies `HttpOnly`/`SameSite=Lax`/`Secure` + Bearer token), rate-limit `/api/auth/login`, URLs signées HMAC, chiffrement AES-256-GCM des tokens Drive, en-têtes sécurité, contrôle strict `owner_id` (`403 Forbidden`)
+- [ ] Implémenter CRUD complet (clips, captures, renommage, albums, mots-clés, favoris, réactions `😂 🔥 👍 🤯 💀`, commentaires, changement mot de passe, liens de partage révocables + OpenGraph `/s/:token`)
+- [ ] Implémenter client Google Drive API v3 (`drive.file`, OAuth `/api/admin/drive/connect` & `callback`, resumable upload création & remplacement, suppression, proxy streaming `Range` / `206 Partial Content`, cache miniatures `/data/thumbnails`, quota Drive, service SPA statique)
+- [ ] Écrire et valider les tests d'intégration (`cargo test -p server` à 100 %) + commit `feat(phase-2): axum server, auth security, permissions, and google drive api`
+
+## Phase 3 : Moteur de Capture Natif Windows (`crates/capture-engine`)
+- [ ] Détection de fenêtre de jeu actif + table d'alias personnalisable + recherche PID processus
+- [ ] Capture `Windows.Graphics.Capture` fenêtre jeu uniquement (zéro bascule bureau) + encodeur GPU auto-détecté (NVENC / AMF / QSV / fallback libx264) + ring buffer circulaire unique en RAM
+- [ ] Capture audio multi-piste WASAPI (Process Loopback jeu, Micro sélectionné, Process Loopback Discord) + muxing MP4 `-movflags +faststart` (Piste 1 mix + Pistes 2–4 isolées)
+- [ ] Capture screenshot (`F7`), hooks clavier globaux configurables (`F7`/`F8`/`F9`) et 4 sons de feedback WAV synthétisés via `rodio` (zéro overlay)
+- [ ] Module éditeur FFmpeg : filmstrip, démuxage pistes isolées `-c copy`, Trim lossless `-c copy`, Cut/Split, Vitesse/Ralenti (`atempo`), Crop, Mixeur multi-pistes, Export Discord `< 9.5 Mo`
+- [ ] Validation Phase 3 (`cargo check -p capture-engine`, `cargo test -p capture-engine`) + commit `feat(phase-3): windows capture engine, wasapi multitrack, hotkeys, and ffmpeg editor`
+
+## Phase 4 : Application Desktop Tauri v2 (`apps/desktop`)
+- [ ] Configurer Tauri v2 + destruction complète de WebView2 à la fermeture/minimisation dans le System Tray + recréation dynamique (`Sm16 Clip That` / `Tm26 Clip That`)
+- [ ] Implémenter commandes Tauri (capture status, périphériques audio, `%APPDATA%\ClipThat\config.json`, démarrage auto Windows `HKCU\...\Run`, stockage token dans Windows Credential Manager via `keyring`, éditeur FFmpeg + progression + export Discord + presse-papiers `CF_HDROP`)
+- [ ] Implémenter file d'upload Google Drive 100 % autonome en Rust (resumable upload + confirmation serveur + suppression immédiate des fichiers temporaires + reprise résiliente hors-ligne)
+- [ ] Préparer configuration sidecar FFmpeg pour packaging `.msi`/`.exe`
+- [ ] Validation Phase 4 (`cargo check --workspace`) + commit `feat(phase-4): tauri desktop shell, zero-webview tray, keyring, and drive upload queue`
+
+## Phase 5 : Frontend Unifié Desktop + Web Mobile (`apps/web`)
+- [ ] Implémenter la DA stricte Medal noire mate anti-tics IA (`#0B0B0D` / `#121215` / `#16161A` / `#222227`, thèmes Bordeaux `Sm16` / Violet `Tm26`, `tabular-nums`, zéro glassmorphism/néon/emoji hors réactions)
+- [ ] Écran de connexion, Top bar Desktop (statut jeu temps réel, keycaps `[F8]` `[F9]` `[F7]`, sync Drive, contrôles fenêtre), rail gauche (`Ma Bibliothèque` / `Bibliothèque de l'autre` / `Paramètres`), sidebar (`Clips`, `Captures d'écran`, `Favoris`, `Jeux`, `Mots-clés`, `Albums`, jauge stockage Drive 5 To)
+- [ ] Grille chronologique avec séparateurs de date, filtres compacts, recherche instantanée, cartes 16:9, popover rapide de mots-clés cumulables et assignation d'albums
+- [ ] Gestionnaire de mots-clés perso, page Paramètres (sections locales masquées en Web, changement mot de passe, connexion Drive admin) et responsive mobile fluide
+- [ ] Validation Phase 5 (`tsc --noEmit`, `npm run build`) + commit `feat(phase-5): medal-inspired frontend for desktop and mobile web`
+
+## Phase 6 : Modale Lecteur, Éditeur Visuel Complet & Social
+- [ ] Modale plein cadre Clip & Lightbox Capture d'écran avec flèches `<` `>`, lecteur central, overlay Crop interactif et timeline filmstrip (zoom, `-5s`/`+5s`, poignées trim, marqueurs cut/split)
+- [ ] Panneau `Détails` (titre + mots-clés cumulables, albums, jeu, date, barre réactions `😂 🔥 👍 🤯 💀`, commentaires horodatés, partage révocable) et respect strict lecture seule sur les clips de l'autre profil
+- [ ] Onglet `Édition` Desktop : pré-écoute temps réel Web Audio API des pistes isolées (Jeu/Micro/Discord), Trim/Cut/Vitesse/Crop/Mixeur, Export Discord `< 10 Mo`, Sauvegarde Drive (Remplacer ou Nouvelle copie) avec progression temps réel
+- [ ] Validation Phase 6 (`tsc --noEmit`, `npm run build`, `cargo check --workspace`) + commit `feat(phase-6): clip modal, full visual editor, reactions, and comments`
+
+## Phase 7 : Packaging Docker, Build Final & Documentation Déploiement
+- [ ] Créer `Dockerfile` multi-stage optimisé, `docker-compose.yml` (volume `./data:/data`, prêt Cloudflare Tunnel) et `.env.example` complet
+- [ ] Rédiger `README.md` complet en français (Google Cloud Console OAuth `drive.file`, `.env`, déploiement Docker VPS -> PC portable RTX 2050 + `cloudflared`, build Windows `npm run tauri build`)
+- [ ] Validation Finale (`cargo check --workspace`, `cargo test --workspace`, `npm run build`) + commit `chore(phase-7): docker deployment, docs, and final verification`
+
+---
+
+## Décisions techniques
+- **Phase 0 :** Environnement vérifié et installé : `git 2.54.0`, `rustc/cargo 1.100.1`, `node v26.15.1` (`npm.cmd` utilisé sous PowerShell 5.1 à cause de la politique d'exécution `npm.ps1`), `ffmpeg 9.1`, `WebView2 159.0.4402.72`. Toolchain Rust active `stable-x86_64-pc-windows-gnu` avec WinLibs GCC 16.2.0 (MSVC Build Tools non installé dans un shell non-élevé ; bascule `msvc` possible ultérieurement si besoin).
