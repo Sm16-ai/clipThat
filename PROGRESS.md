@@ -24,12 +24,12 @@ Suivi strict de l'exécution séquentielle de `SPEC.md` avec portes de validatio
 - [x] Écrire et valider les tests d'intégration (`cargo test -p server` à 100 %) + commit `feat(phase-2): axum server, auth security, permissions, and google drive api`
 
 ## Phase 3 : Moteur de Capture Natif Windows (`crates/capture-engine`)
-- [ ] Détection de fenêtre de jeu actif + table d'alias personnalisable + recherche PID processus
-- [ ] Capture `Windows.Graphics.Capture` fenêtre jeu uniquement (zéro bascule bureau) + encodeur GPU auto-détecté (NVENC / AMF / QSV / fallback libx264) + ring buffer circulaire unique en RAM
-- [ ] Capture audio multi-piste WASAPI (Process Loopback jeu, Micro sélectionné, Process Loopback Discord) + muxing MP4 `-movflags +faststart` (Piste 1 mix + Pistes 2–4 isolées)
-- [ ] Capture screenshot (`F7`), hooks clavier globaux configurables (`F7`/`F8`/`F9`) et 4 sons de feedback WAV synthétisés via `rodio` (zéro overlay)
-- [ ] Module éditeur FFmpeg : filmstrip, démuxage pistes isolées `-c copy`, Trim lossless `-c copy`, Cut/Split, Vitesse/Ralenti (`atempo`), Crop, Mixeur multi-pistes, Export Discord `< 9.5 Mo`
-- [ ] Validation Phase 3 (`cargo check -p capture-engine`, `cargo test -p capture-engine`) + commit `feat(phase-3): windows capture engine, wasapi multitrack, hotkeys, and ffmpeg editor`
+- [x] Détection de fenêtre de jeu actif + table d'alias personnalisable + recherche PID processus
+- [x] Capture `Windows.Graphics.Capture` fenêtre jeu uniquement (zéro bascule bureau) + encodeur GPU auto-détecté (NVENC / AMF / QSV / fallback libx264) + ring buffer circulaire unique en RAM
+- [x] Capture audio multi-piste WASAPI (Process Loopback jeu, Micro sélectionné, Process Loopback Discord) + muxing MP4 `-movflags +faststart` (Piste 1 mix + Pistes 2–4 isolées)
+- [x] Capture screenshot (`F7`), hooks clavier globaux configurables (`F7`/`F8`/`F9`) et 4 sons de feedback WAV synthétisés via `rodio` (zéro overlay)
+- [x] Module éditeur FFmpeg : filmstrip, démuxage pistes isolées `-c copy`, Trim lossless `-c copy`, Cut/Split, Vitesse/Ralenti (`atempo`), Crop, Mixeur multi-pistes, Export Discord `< 9.5 Mo`
+- [x] Validation Phase 3 (`cargo check -p capture-engine`, `cargo test -p capture-engine`) + commit `feat(phase-3): windows capture engine, wasapi multitrack, hotkeys, and ffmpeg editor`
 
 ## Phase 4 : Application Desktop Tauri v2 (`apps/desktop`)
 - [ ] Configurer Tauri v2 + destruction complète de WebView2 à la fermeture/minimisation dans le System Tray + recréation dynamique (`Sm16 Clip That` / `Tm26 Clip That`)
@@ -62,3 +62,4 @@ Suivi strict de l'exécution séquentielle de `SPEC.md` avec portes de validatio
 - **Phase 0 :** Environnement vérifié et installé : `git 2.54.0`, `rustc/cargo 1.100.1`, `node v26.15.1` (`npm.cmd` utilisé sous PowerShell 5.1 à cause de la politique d'exécution `npm.ps1`), `ffmpeg 9.1`, `WebView2 159.0.4402.72`. Toolchain Rust active `stable-x86_64-pc-windows-gnu` avec WinLibs GCC 16.2.0 (MSVC Build Tools non installé dans un shell non-élevé ; bascule `msvc` possible ultérieurement si besoin).
 - **Phase 1 :** Contrats DTOs partagés verrouillés dans `crates/shared` (4 tests unitaires verts), migrations SQLite complètes créées dans `crates/server/migrations/0001_initial.sql` (11 tables + 10 index), frontend `apps/web` initialisé (React 18 + TS + Vite + Tailwind v3 + Lucide). `apps/desktop/src-tauri` sera ajouté au workspace en Phase 4.
 - **Phase 2 :** Serveur Axum complet avec URLs signées HMAC-SHA256 (15 min) pour un streaming `<video>`/`<img>` identique sur Tauri Desktop et Web mobile, chiffrement AES-256-GCM des tokens OAuth Google Drive en SQLite, fallback `404` JSON dédié sous `/api` (garantissant l'absence de `/api/auth/register`), et trait `DriveStorage` avec `GoogleDriveClient` + `MockDriveClient` (3/3 tests d'intégration verts).
+- **Phase 3 :** Moteur natif Windows `crates/capture-engine` compilé et testé (7/7 tests verts) avec `windows 0.58` (WGC fenêtre jeu uniquement, WASAPI Process Loopback par PID jeu & Discord + micro, hook clavier bas-niveau `WH_KEYBOARD_LL`), `rodio` pour 4 sons WAV synthétisés en mémoire, ring buffer circulaire RAM unique et générateur FFmpeg complet (trim lossless `-c copy`, cut/split, `atempo` chaîné, crop, mixeur 3 pistes préservant les pistes isolées, calcul bitrate Discord `< 9.5 Mo`). Dépendances Windows isolées sous `[target.'cfg(windows)'.dependencies]` pour compatibilité Docker Linux.
