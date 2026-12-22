@@ -34,6 +34,7 @@ interface EditorPanelProps {
   preparing: boolean;
   progress: EditProgressEvent | null;
   statusMessage: string | null;
+  errorMessage: string | null;
   onChangeTrim: (start: number, end: number) => void;
   onRemoveCut: (index: number) => void;
   onChangeSpeed: (speed: number) => void;
@@ -46,7 +47,7 @@ interface EditorPanelProps {
   onSaveDrive: (replaceExisting: boolean) => Promise<void>;
 }
 
-const SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.5, 2] as const;
+const SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.5, 2, 4] as const;
 
 export function EditorPanel({
   duration,
@@ -63,6 +64,7 @@ export function EditorPanel({
   preparing,
   progress,
   statusMessage,
+  errorMessage,
   onChangeTrim,
   onRemoveCut,
   onChangeSpeed,
@@ -215,11 +217,27 @@ export function EditorPanel({
 
       {/* Speed / Slow-mo */}
       <section className="space-y-2">
-        <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-          <Gauge className="w-3 h-3" />
-          Vitesse / Ralenti
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+            <Gauge className="w-3 h-3" />
+            Vitesse / Ralenti
+          </div>
+          <span className="text-[10px] text-zinc-400 tabular-nums">
+            Durée finale ~
+            {formatSeconds(
+              Math.max(
+                0.2,
+                (Math.max(0.2, trimEnd - trimStart) -
+                  removedSegments.reduce(
+                    (acc, s) => acc + Math.max(0, Math.min(s.end_sec, trimEnd) - Math.max(s.start_sec, trimStart)),
+                    0,
+                  )) /
+                  Math.max(0.25, globalSpeed),
+              ),
+            )}
+          </span>
         </div>
-        <div className="grid grid-cols-6 gap-1">
+        <div className="grid grid-cols-7 gap-1">
           {SPEED_PRESETS.map((sp) => (
             <button
               key={sp}
@@ -347,6 +365,14 @@ export function EditorPanel({
         </div>
       )}
       {statusMessage && <p className="text-[11px] text-emerald-400">{statusMessage}</p>}
+      {errorMessage && (
+        <div
+          role="alert"
+          className="text-[11px] text-red-400 bg-red-950/40 border border-red-900/60 rounded-md px-2.5 py-2"
+        >
+          {errorMessage}
+        </div>
+      )}
 
       {/* Discord Export (< 10 Mo) */}
       <section className="pt-2 border-t border-border space-y-2">

@@ -12,7 +12,7 @@ import {
   Info,
   ZoomIn,
 } from 'lucide-react';
-import { api, resolveMediaUrl } from '../lib/api';
+import { api, formatError, resolveMediaUrl } from '../lib/api';
 import { AudioMixerPreview } from '../lib/audioMixerPreview';
 import { formatSeconds } from '../lib/format';
 import { desktop } from '../lib/platform';
@@ -108,6 +108,29 @@ export function MediaModal({
   const [copyDiscordClipboard, setCopyDiscordClipboard] = useState(true);
   const [progress, setProgress] = useState<EditProgressEvent | null>(null);
   const [editorMsg, setEditorMsg] = useState<string | null>(null);
+  const [editorError, setEditorError] = useState<string | null>(null);
+
+  const hasDemuxedTracks = Boolean(
+    demuxInfo &&
+      (demuxInfo.game_track_url || demuxInfo.mic_track_url || demuxInfo.discord_track_url),
+  );
+  const useLiveMultitrack = tab === 'editor' && hasDemuxedTracks;
+
+  const videoSrc =
+    tab === 'editor' && demuxInfo
+      ? demuxInfo.local_video_url
+      : resolveMediaUrl(item.stream_url);
+
+  const applyVideoPlaybackSettings = (v: HTMLVideoElement | null) => {
+    if (!v) return;
+    v.playbackRate = globalSpeed;
+    const pitchEl = v as HTMLVideoElement & {
+      preservesPitch?: boolean;
+      webkitPreservesPitch?: boolean;
+    };
+    if ('preservesPitch' in pitchEl) pitchEl.preservesPitch = preservePitch;
+    if ('webkitPreservesPitch' in pitchEl) pitchEl.webkitPreservesPitch = preservePitch;
+  };
 
   // Load full detail + comments on item change
   useEffect(() => {
@@ -123,6 +146,7 @@ export function MediaModal({
     setAudioMix(DEFAULT_AUDIO_MIX);
     setProgress(null);
     setEditorMsg(null);
+    setEditorError(null);
     const dur = item.duration_ms ? item.duration_ms / 1000 : 30;
     setDuration(dur);
     setTrimStart(0);
@@ -181,23 +205,26 @@ export function MediaModal({
     if (tab !== 'editor' || !canEdit || demuxInfo) return;
     let active = true;
     setPreparingEditor(true);
+    setEditorError(null);
     desktop
       .prepareClipForEditor(item.id, resolveMediaUrl(item.stream_url))
       .then((info) => {
         if (!active) return;
-        setDemuxInfo(info);
-        setDuration(info.duration_sec);
-        setTrimStart(0);
-        setTrimEnd(info.duration_sec);
         mixerRef.current.load({
           game: info.game_track_url,
           mic: info.mic_track_url,
           discord: info.discord_track_url,
         });
         mixerRef.current.applyMix(audioMix, muteAudio);
+        mixerRef.current.setPlaybackRate(globalSpeed);
+        mixerRef.current.setPreservesPitch(preservePitch);
+        setDemuxInfo(info);
+        setDuration(info.duration_sec);
+        setTrimStart(0);
+        setTrimEnd(info.duration_sec);
       })
       .catch((err) => {
-        if (active) setEditorMsg(err instanceof Error ? err.message : 'Erreur préparation éditeur');
+        if (active) setEditorError(formatError(err, 'Erreur préparation éditeur'));
       })
       .finally(() => {
         if (active) setPreparingEditor(false);
@@ -207,17 +234,25 @@ export function MediaModal({
     };
   }, [tab, canEdit, demuxInfo, item.id, item.stream_url]);
 
+  // Pause cleanly when switching tabs so multitrack audio never keeps playing in background
+  useEffect(() => {
+    if (videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+    }
+    mixerRef.current.pause();
+    setPlaying(false);
+  }, [tab]);
+
   // Keep Web Audio mixer live gain & speed synced
   useEffect(() => {
     mixerRef.current.applyMix(audioMix, muteAudio);
   }, [audioMix, muteAudio]);
 
   useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.playbackRate = globalSpeed;
-    }
+    applyVideoPlaybackSettings(videoRef.current);
     mixerRef.current.setPlaybackRate(globalSpeed);
-  }, [globalSpeed]);
+    mixerRef.current.setPreservesPitch(preservePitch);
+  }, [globalSpeed, preservePitch, videoSrc]);
 
   // Cleanup temp editor files on modal unmount
   useEffect(() => {
@@ -229,12 +264,17 @@ export function MediaModal({
     };
   }, [isDesktop, item.id]);
 
-  const useLiveMultitrack = tab === 'editor' && mixerRef.current.hasTracks();
-
   const togglePlay = () => {
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
+      if (tab === 'editor' && (v.currentTime < trimStart || v.currentTime >= trimEnd - 0.05)) {
+        v.currentTime = trimStart;
+        setCurrentTime(trimStart);
+      }
+      applyVideoPlaybackSettings(v);
+      mixerRef.current.setPlaybackRate(globalSpeed);
+      mixerRef.current.setPreservesPitch(preservePitch);
       v.play().catch(() => {});
       if (useLiveMultitrack) {
         mixerRef.current.play(v.currentTime);
@@ -248,13 +288,14 @@ export function MediaModal({
   };
 
   const handleSeek = (t: number) => {
+    const clamped = Math.max(0, Math.min(duration, t));
     const v = videoRef.current;
     if (v) {
-      v.currentTime = t;
+      v.currentTime = clamped;
     }
-    setCurrentTime(t);
+    setCurrentTime(clamped);
     if (useLiveMultitrack) {
-      mixerRef.current.seek(t);
+      mixerRef.current.seek(clamped);
     }
   };
 
@@ -311,38 +352,45 @@ export function MediaModal({
   const handleExportDiscord = async () => {
     if (!demuxInfo) return;
     setEditorMsg(null);
-    const savedPath = await desktop.exportDiscordClip({
-      spec: buildEditSpec(true),
-      title: item.title,
-      copy_to_clipboard: copyDiscordClipboard,
-    });
-    setEditorMsg(
-      copyDiscordClipboard
-        ? `Export Discord (< 10 Mo) enregistré et copié dans le presse-papiers : ${savedPath}`
-        : `Export Discord enregistré : ${savedPath}`,
-    );
+    setEditorError(null);
+    try {
+      const savedPath = await desktop.exportDiscordClip({
+        spec: buildEditSpec(true),
+        title: item.title,
+        copy_to_clipboard: copyDiscordClipboard,
+      });
+      setEditorMsg(
+        copyDiscordClipboard
+          ? `Export Discord (< 10 Mo) enregistré et copié dans le presse-papiers : ${savedPath}`
+          : `Export Discord enregistré : ${savedPath}`,
+      );
+    } catch (err) {
+      setProgress(null);
+      setEditorError(formatError(err, 'Échec de l’export Discord'));
+    }
   };
 
   const handleSaveDrive = async (replaceExisting: boolean) => {
     if (!demuxInfo) return;
     setEditorMsg(null);
-    await desktop.saveEditedClipToDrive({
-      spec: buildEditSpec(false),
-      title: replaceExisting ? item.title : `${item.title} (Édité)`,
-      game_name: item.game_name,
-      replace_existing: replaceExisting,
-    });
-    setEditorMsg(
-      replaceExisting
-        ? 'Rendu terminé : remplacement en cours sur Google Drive.'
-        : 'Rendu terminé : upload du nouveau clip en cours sur Google Drive.',
-    );
+    setEditorError(null);
+    try {
+      await desktop.saveEditedClipToDrive({
+        spec: buildEditSpec(false),
+        title: replaceExisting ? item.title : `${item.title} (Édité)`,
+        game_name: item.game_name,
+        replace_existing: replaceExisting,
+      });
+      setEditorMsg(
+        replaceExisting
+          ? 'Rendu terminé : remplacement en cours sur Google Drive.'
+          : 'Rendu terminé : upload du nouveau clip en cours sur Google Drive.',
+      );
+    } catch (err) {
+      setProgress(null);
+      setEditorError(formatError(err, 'Échec du rendu ou de la sauvegarde Drive'));
+    }
   };
-
-  const videoSrc =
-    tab === 'editor' && demuxInfo
-      ? demuxInfo.local_video_url
-      : resolveMediaUrl(item.stream_url);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/90 flex flex-col">
@@ -397,12 +445,41 @@ export function MediaModal({
                       setDuration(d);
                       if (trimEnd === 30 && d !== 30) setTrimEnd(d);
                     }
+                    applyVideoPlaybackSettings(e.currentTarget);
+                  }}
+                  onPlay={(e) => {
+                    applyVideoPlaybackSettings(e.currentTarget);
+                  }}
+                  onWaiting={() => {
+                    if (useLiveMultitrack) mixerRef.current.pause();
+                  }}
+                  onPlaying={(e) => {
+                    applyVideoPlaybackSettings(e.currentTarget);
+                    if (useLiveMultitrack && !e.currentTarget.paused) {
+                      mixerRef.current.play(e.currentTarget.currentTime);
+                    }
                   }}
                   onTimeUpdate={(e) => {
-                    const t = e.currentTarget.currentTime;
+                    const v = e.currentTarget;
+                    const t = v.currentTime;
+                    if (tab === 'editor' && !v.paused) {
+                      const hitCut = removedSegments.find(
+                        (seg) => t >= seg.start_sec && t < seg.end_sec - 0.05,
+                      );
+                      if (hitCut) {
+                        const jumpTo = Math.min(trimEnd, hitCut.end_sec);
+                        v.currentTime = jumpTo;
+                        setCurrentTime(jumpTo);
+                        if (useLiveMultitrack) mixerRef.current.seek(jumpTo);
+                        return;
+                      }
+                      if (useLiveMultitrack) {
+                        mixerRef.current.syncIfDrifted(t);
+                      }
+                    }
                     setCurrentTime(t);
                     if (tab === 'editor' && t >= trimEnd) {
-                      e.currentTarget.pause();
+                      v.pause();
                       mixerRef.current.pause();
                       setPlaying(false);
                     }
@@ -638,15 +715,12 @@ export function MediaModal({
               muteAudio={muteAudio}
               crop={crop}
               audioMix={audioMix}
-              hasMultitrack={Boolean(
-                demuxInfo?.game_track_url ||
-                  demuxInfo?.mic_track_url ||
-                  demuxInfo?.discord_track_url,
-              )}
+              hasMultitrack={hasDemuxedTracks}
               copyDiscordToClipboard={copyDiscordClipboard}
               preparing={preparingEditor}
               progress={progress}
               statusMessage={editorMsg}
+              errorMessage={editorError}
               onChangeTrim={(s, e) => {
                 setTrimStart(s);
                 setTrimEnd(e);

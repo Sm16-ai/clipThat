@@ -3,7 +3,9 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::encoder::{configure_hidden_command, encoder_name, encoder_preset_args};
+use crate::encoder::{
+    configure_hidden_command, encoder_hq_rate_args, encoder_name, encoder_preset_args,
+};
 use crate::error::{CaptureError, CaptureResult};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +165,7 @@ pub fn build_edit_ffmpeg_args(
 
     let has_multitrack = probed_audio_tracks >= 4;
     let mut fc_parts: Vec<String> = Vec::new();
-    let speed = spec.global_speed.clamp(0.25, 2.0);
+    let speed = spec.global_speed.clamp(0.25, 4.0);
     let has_speed = (speed - 1.0).abs() > 0.001;
 
     // Video segments trim + concat
@@ -182,9 +184,14 @@ pub fn build_edit_ffmpeg_args(
         if has_speed {
             chain.push_str(&format!(",setpts=PTS/{:.4}", speed));
         }
-        chain.push_str(&format!("[v{}]", idx));
+        let out_pad = if kept.len() == 1 {
+            "[vout]".to_string()
+        } else {
+            format!("[v{}]", idx)
+        };
+        chain.push_str(&out_pad);
         fc_parts.push(chain);
-        v_concat_inputs.push_str(&format!("[v{}]", idx));
+        v_concat_inputs.push_str(&out_pad);
     }
 
     if kept.len() > 1 {
@@ -193,15 +200,17 @@ pub fn build_edit_ffmpeg_args(
             v_concat_inputs,
             kept.len()
         ));
-    } else {
-        fc_parts.push("[v0]copy[vout]".to_string());
     }
 
     // Audio handling
     let mut audio_maps: Vec<(String, &'static str)> = Vec::new();
     if !spec.mute_audio && probed_audio_tracks > 0 {
-        let atempo_suffix = if has_speed && spec.preserve_pitch {
-            format!(",{}", build_atempo_chain(speed))
+        let speed_audio_suffix = if has_speed {
+            if spec.preserve_pitch {
+                format!(",{}", build_atempo_chain(speed))
+            } else {
+                format!(",asetrate=48000*{:.4},aresample=48000", speed)
+            }
         } else {
             String::new()
         };
@@ -217,11 +226,16 @@ pub fn build_edit_ffmpeg_args(
             for (a_idx, vol, muted, tag, _title) in tracks {
                 let mut a_concat = String::new();
                 for (s_idx, seg) in kept.iter().enumerate() {
+                    let out_pad = if kept.len() == 1 {
+                        format!("[{}_raw]", tag)
+                    } else {
+                        format!("[{}_{}]", tag, s_idx)
+                    };
                     fc_parts.push(format!(
-                        "[0:a:{}]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS{}[{}_{}]",
-                        a_idx, seg.start_sec, seg.end_sec, atempo_suffix, tag, s_idx
+                        "[0:a:{}]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS{}{}",
+                        a_idx, seg.start_sec, seg.end_sec, speed_audio_suffix, out_pad
                     ));
-                    a_concat.push_str(&format!("[{}_{}]", tag, s_idx));
+                    a_concat.push_str(&out_pad);
                 }
                 if kept.len() > 1 {
                     fc_parts.push(format!(
@@ -230,8 +244,6 @@ pub fn build_edit_ffmpeg_args(
                         kept.len(),
                         tag
                     ));
-                } else {
-                    fc_parts.push(format!("[{}_0]acopy[{}_raw]", tag, tag));
                 }
 
                 let eff_vol = if muted { 0.0 } else { vol.clamp(0.0, 2.0) };
@@ -265,11 +277,16 @@ pub fn build_edit_ffmpeg_args(
             // Single-track fallback
             let mut a_concat = String::new();
             for (s_idx, seg) in kept.iter().enumerate() {
+                let out_pad = if kept.len() == 1 {
+                    "[amix_out]".to_string()
+                } else {
+                    format!("[a0_{}]", s_idx)
+                };
                 fc_parts.push(format!(
-                    "[0:a:0]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS{}[a0_{}]",
-                    seg.start_sec, seg.end_sec, atempo_suffix, s_idx
+                    "[0:a:0]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS{}{}",
+                    seg.start_sec, seg.end_sec, speed_audio_suffix, out_pad
                 ));
-                a_concat.push_str(&format!("[a0_{}]", s_idx));
+                a_concat.push_str(&out_pad);
             }
             if kept.len() > 1 {
                 fc_parts.push(format!(
@@ -277,8 +294,6 @@ pub fn build_edit_ffmpeg_args(
                     a_concat,
                     kept.len()
                 ));
-            } else {
-                fc_parts.push("[a0_0]acopy[amix_out]".to_string());
             }
             audio_maps.push(("[amix_out]".to_string(), "Mix"));
         }
@@ -292,13 +307,13 @@ pub fn build_edit_ffmpeg_args(
 
     let enc = encoder_name(spec.encoder, detected_auto_encoder);
     args.extend(["-c:v".to_string(), enc.clone()]);
-    for p in encoder_preset_args(&enc) {
-        args.push(p.to_string());
-    }
-    args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
 
     let effective_duration: f64 = kept.iter().map(|s| s.end_sec - s.start_sec).sum::<f64>() / speed;
     if spec.discord_export {
+        for p in encoder_preset_args(&enc) {
+            args.push(p.to_string());
+        }
+        args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
         let plan = calculate_discord_bitrates(effective_duration);
         args.extend([
             "-b:v".to_string(),
@@ -316,13 +331,17 @@ pub fn build_edit_ffmpeg_args(
                 format!("{}k", plan.audio_kbps),
             ]);
         }
-    } else if !audio_maps.is_empty() {
-        args.extend([
-            "-c:a".to_string(),
-            "aac".to_string(),
-            "-b:a".to_string(),
-            "192k".to_string(),
-        ]);
+    } else {
+        args.extend(encoder_hq_rate_args(&enc, 18_000, 25_000, 36_000, 19));
+        args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
+        if !audio_maps.is_empty() {
+            args.extend([
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                "192k".to_string(),
+            ]);
+        }
     }
 
     for (idx, (_, title)) in audio_maps.iter().enumerate() {
@@ -490,7 +509,7 @@ where
 {
     let args = build_edit_ffmpeg_args(spec, probed_audio_tracks, detected_auto_encoder);
     let expected_dur_ms = ((spec.trim_end_sec - spec.trim_start_sec).max(0.5)
-        / spec.global_speed.clamp(0.25, 2.0)
+        / spec.global_speed.clamp(0.25, 4.0)
         * 1000.0) as f64;
 
     on_progress(EditProgressEvent {
@@ -509,9 +528,26 @@ where
     configure_hidden_command(&mut cmd);
     cmd.args(&args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            let mut lines: Vec<String> = Vec::new();
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
+                    if lines.len() > 8 {
+                        lines.remove(0);
+                    }
+                }
+            }
+            lines.join(" | ")
+        })
+    });
+
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
@@ -531,8 +567,15 @@ where
     }
 
     let status = child.wait()?;
+    let stderr_tail = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     if !status.success() {
-        let err = "FFmpeg a retourné une erreur lors du rendu.".to_string();
+        let err = if stderr_tail.is_empty() {
+            "FFmpeg a retourné une erreur lors du rendu.".to_string()
+        } else {
+            format!("Erreur FFmpeg : {stderr_tail}")
+        };
         on_progress(EditProgressEvent {
             job_id: job_id.to_string(),
             percent: 0.0,
@@ -615,11 +658,40 @@ mod tests {
         assert!(fc.contains("amix=inputs=3"));
         assert!(fc.contains("volume=1.500"));
         assert!(fc.contains("volume=0.000"));
-        // Preserves isolated tracks 2, 3, 4 on Drive save
+        // Preserves isolated tracks 2, 3, 4 on Drive save and uses HQ NVENC rate control
         assert!(args.contains(&"[tgame_iso]".to_string()));
         assert!(args.contains(&"[tmic_iso]".to_string()));
         assert!(args.contains(&"[tdisc_iso]".to_string()));
         assert!(args.contains(&"h264_nvenc".to_string()));
+        assert!(args.contains(&"-cq".to_string()));
+        assert!(args.contains(&"18000k".to_string()));
+    }
+
+    #[test]
+    fn speed_without_pitch_preservation_and_4x_speed_build_valid_audio_filters() {
+        let mut spec = base_spec();
+        spec.global_speed = 4.0;
+        spec.preserve_pitch = true;
+        let args = build_edit_ffmpeg_args(&spec, 1, "h264_nvenc");
+        let fc_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
+        let fc = &args[fc_idx + 1];
+        assert!(fc.contains("setpts=PTS/4.0000"));
+        assert!(fc.contains("atempo=2.0,atempo=2.0"));
+
+        let mut spec_nopitch = base_spec();
+        spec_nopitch.global_speed = 0.5;
+        spec_nopitch.preserve_pitch = false;
+        let args2 = build_edit_ffmpeg_args(&spec_nopitch, 1, "h264_nvenc");
+        let fc_idx2 = args2.iter().position(|a| a == "-filter_complex").unwrap();
+        let fc2 = &args2[fc_idx2 + 1];
+        assert!(fc2.contains("setpts=PTS/0.5000"));
+        assert!(fc2.contains("asetrate=48000*0.5000,aresample=48000"));
+
+        let mut spec_muted = base_spec();
+        spec_muted.global_speed = 2.0;
+        spec_muted.mute_audio = true;
+        let args3 = build_edit_ffmpeg_args(&spec_muted, 4, "h264_nvenc");
+        assert!(!args3.contains(&"[amix_out]".to_string()));
     }
 
     #[test]

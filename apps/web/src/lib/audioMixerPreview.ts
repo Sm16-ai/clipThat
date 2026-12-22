@@ -5,6 +5,11 @@ interface TrackChannel {
   gain: GainNode;
 }
 
+type PitchMediaElement = HTMLAudioElement & {
+  preservesPitch?: boolean;
+  webkitPreservesPitch?: boolean;
+};
+
 /**
  * Synchronized 3-track Web Audio API mixer for live preview of isolated Game / Mic / Discord tracks
  * demuxed via FFmpeg `-c copy` while the central `<video>` element stays muted.
@@ -14,6 +19,8 @@ export class AudioMixerPreview {
   private game: TrackChannel | null = null;
   private mic: TrackChannel | null = null;
   private discord: TrackChannel | null = null;
+  private playbackRate = 1;
+  private preservesPitch = true;
 
   load(urls: {
     game: string | null;
@@ -28,9 +35,12 @@ export class AudioMixerPreview {
 
     const createTrack = (url: string | null): TrackChannel | null => {
       if (!url) return null;
-      const audio = new Audio(url);
+      const audio = new Audio(url) as PitchMediaElement;
       audio.crossOrigin = 'anonymous';
       audio.preload = 'auto';
+      audio.playbackRate = this.playbackRate;
+      if ('preservesPitch' in audio) audio.preservesPitch = this.preservesPitch;
+      if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = this.preservesPitch;
       const source = ctx.createMediaElementSource(audio);
       const gain = ctx.createGain();
       source.connect(gain).connect(ctx.destination);
@@ -57,15 +67,36 @@ export class AudioMixerPreview {
   }
 
   setPlaybackRate(rate: number) {
+    this.playbackRate = Math.max(0.25, Math.min(4, rate));
     for (const ch of [this.game, this.mic, this.discord]) {
-      if (ch) ch.audio.playbackRate = rate;
+      if (ch) ch.audio.playbackRate = this.playbackRate;
+    }
+  }
+
+  setPreservesPitch(preserve: boolean) {
+    this.preservesPitch = preserve;
+    for (const ch of [this.game, this.mic, this.discord]) {
+      if (!ch) continue;
+      const el = ch.audio as PitchMediaElement;
+      if ('preservesPitch' in el) el.preservesPitch = preserve;
+      if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = preserve;
     }
   }
 
   seek(timeSec: number) {
+    const target = Math.max(0, timeSec);
     for (const ch of [this.game, this.mic, this.discord]) {
-      if (ch && Math.abs(ch.audio.currentTime - timeSec) > 0.08) {
-        ch.audio.currentTime = Math.max(0, timeSec);
+      if (ch && Math.abs(ch.audio.currentTime - target) > 0.04) {
+        ch.audio.currentTime = target;
+      }
+    }
+  }
+
+  syncIfDrifted(timeSec: number, maxDriftSec = 0.12) {
+    const target = Math.max(0, timeSec);
+    for (const ch of [this.game, this.mic, this.discord]) {
+      if (ch && !ch.audio.paused && Math.abs(ch.audio.currentTime - target) > maxDriftSec) {
+        ch.audio.currentTime = target;
       }
     }
   }
@@ -77,6 +108,7 @@ export class AudioMixerPreview {
     this.seek(timeSec);
     for (const ch of [this.game, this.mic, this.discord]) {
       if (ch) {
+        ch.audio.playbackRate = this.playbackRate;
         ch.audio.play().catch(() => {});
       }
     }
