@@ -1,0 +1,63 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureState {
+    Idle,
+    Recording,
+    Saving,
+    Error,
+}
+
+impl Default for CaptureState {
+    fn default() -> Self {
+        CaptureState::Idle
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureStatus {
+    pub state: CaptureState,
+    pub active_game: Option<String>,
+    pub active_process: Option<String>,
+    pub buffer_seconds: u32,
+    pub encoder_in_use: String,
+    pub pending_uploads: usize,
+    pub last_error: Option<String>,
+}
+
+impl Default for CaptureStatus {
+    fn default() -> Self {
+        Self {
+            state: CaptureState::Idle,
+            active_game: None,
+            active_process: None,
+            buffer_seconds: 0,
+            encoder_in_use: "auto".to_string(),
+            pending_uploads: 0,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioDeviceKind {
+    Input,
+    Output,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub kind: AudioDeviceKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadQueueStatus {
+    pub pending_count: usize,
+    pub active_upload_title: Option<String>,
+    pub last_error: Option<String>,
+}

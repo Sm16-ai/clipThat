@@ -1,0 +1,160 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+use crate::VideoEncoderChoice;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoResolution {
+    P720,
+    P1080,
+    P1440,
+    Native,
+}
+
+impl Default for VideoResolution {
+    fn default() -> Self {
+        VideoResolution::P1080
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotFormat {
+    Png,
+    Webp,
+}
+
+impl Default for ScreenshotFormat {
+    fn default() -> Self {
+        ScreenshotFormat::Png
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoCaptureConfig {
+    pub resolution: VideoResolution,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub encoder: VideoEncoderChoice,
+}
+
+impl Default for VideoCaptureConfig {
+    fn default() -> Self {
+        Self {
+            resolution: VideoResolution::P1080,
+            fps: 60,
+            bitrate_kbps: 12_000,
+            encoder: VideoEncoderChoice::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioCaptureConfig {
+    pub mic_device_id: Option<String>,
+    pub game_output_device_id: Option<String>,
+    pub discord_process_name: String,
+    pub capture_game_audio: bool,
+    pub capture_mic_audio: bool,
+    pub capture_discord_audio: bool,
+}
+
+impl Default for AudioCaptureConfig {
+    fn default() -> Self {
+        Self {
+            mic_device_id: None,
+            game_output_device_id: None,
+            discord_process_name: "Discord.exe".to_string(),
+            capture_game_audio: true,
+            capture_mic_audio: true,
+            capture_discord_audio: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureHotkeysConfig {
+    pub short_clip_secs: u32,
+    pub long_clip_secs: u32,
+    pub hotkey_short_clip: String,
+    pub hotkey_long_clip: String,
+    pub hotkey_screenshot: String,
+    pub screenshot_format: ScreenshotFormat,
+    #[serde(default)]
+    pub game_aliases: HashMap<String, String>,
+}
+
+impl Default for CaptureHotkeysConfig {
+    fn default() -> Self {
+        Self {
+            short_clip_secs: 30,
+            long_clip_secs: 60,
+            hotkey_short_clip: "F8".to_string(),
+            hotkey_long_clip: "F9".to_string(),
+            hotkey_screenshot: "F7".to_string(),
+            screenshot_format: ScreenshotFormat::Png,
+            game_aliases: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackConfig {
+    pub sounds_enabled: bool,
+    pub sound_volume: f32,
+}
+
+impl Default for FeedbackConfig {
+    fn default() -> Self {
+        Self {
+            sounds_enabled: true,
+            sound_volume: 0.75,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemConfig {
+    pub auto_start_windows: bool,
+    pub minimize_to_tray_on_close: bool,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            auto_start_windows: false,
+            minimize_to_tray_on_close: true,
+        }
+    }
+}
+
+/// Stored exclusively in `%APPDATA%\ClipThat\config.json` on Desktop.
+/// NEVER stores the session token (which lives in Windows Credential Manager via `keyring`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalConfig {
+    pub server_url: String,
+    #[serde(default)]
+    pub video: VideoCaptureConfig,
+    #[serde(default)]
+    pub audio: AudioCaptureConfig,
+    #[serde(default)]
+    pub capture: CaptureHotkeysConfig,
+    #[serde(default)]
+    pub feedback: FeedbackConfig,
+    #[serde(default)]
+    pub system: SystemConfig,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self {
+            server_url: "http://127.0.0.1:8080".to_string(),
+            video: VideoCaptureConfig::default(),
+            audio: AudioCaptureConfig::default(),
+            capture: CaptureHotkeysConfig::default(),
+            feedback: FeedbackConfig::default(),
+            system: SystemConfig::default(),
+        }
+    }
+}

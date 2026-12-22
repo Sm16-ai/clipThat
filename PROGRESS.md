@@ -11,10 +11,10 @@ Suivi strict de l'exécution séquentielle de `SPEC.md` avec portes de validatio
 - [x] Validation Phase 0 (`rustc --version`, `cargo --version`, `node --version`, `npm --version`, `ffmpeg -version`) + commit `chore(phase-0): setup environment and progress tracker`
 
 ## Phase 1 : Monorepo, Contrats Partagés (`crates/shared`) & Base SQLite
-- [ ] Initialiser le workspace Cargo (`crates/shared`, `crates/server`, `crates/capture-engine`) et `apps/web` (Vite + React + TS + Tailwind + Lucide)
-- [ ] Définir tous les DTOs/contrats sérialisables dans `crates/shared` avec tests unitaires
-- [ ] Rédiger les migrations SQLite complètes (`crates/server/migrations/0001_initial.sql`) avec tous les index requis
-- [ ] Validation Phase 1 (`cargo check --workspace`, `cargo test -p shared`) + commit `feat(phase-1): monorepo scaffold, shared contracts, and sqlite schema`
+- [x] Initialiser le workspace Cargo (`crates/shared`, `crates/server`, `crates/capture-engine`) et `apps/web` (Vite + React + TS + Tailwind + Lucide)
+- [x] Définir tous les DTOs/contrats sérialisables dans `crates/shared` avec tests unitaires
+- [x] Rédiger les migrations SQLite complètes (`crates/server/migrations/0001_initial.sql`) avec tous les index requis
+- [x] Validation Phase 1 (`cargo check --workspace`, `cargo test -p shared`) + commit `feat(phase-1): monorepo scaffold, shared contracts, and sqlite schema`
 
 ## Phase 2 : Serveur Rust (`crates/server`), Sécurité & Connecteur Google Drive
 - [ ] Implémenter Axum + SQLite WAL + migrations embarquées + seed Argon2id (`Sm16` / `Tm26`, sans route `/register`)
@@ -60,3 +60,4 @@ Suivi strict de l'exécution séquentielle de `SPEC.md` avec portes de validatio
 
 ## Décisions techniques
 - **Phase 0 :** Environnement vérifié et installé : `git 2.54.0`, `rustc/cargo 1.100.1`, `node v26.15.1` (`npm.cmd` utilisé sous PowerShell 5.1 à cause de la politique d'exécution `npm.ps1`), `ffmpeg 9.1`, `WebView2 159.0.4402.72`. Toolchain Rust active `stable-x86_64-pc-windows-gnu` avec WinLibs GCC 16.2.0 (MSVC Build Tools non installé dans un shell non-élevé ; bascule `msvc` possible ultérieurement si besoin).
+- **Phase 1 :** Contrats DTOs partagés verrouillés dans `crates/shared` (4 tests unitaires verts), migrations SQLite complètes créées dans `crates/server/migrations/0001_initial.sql` (11 tables + 10 index), frontend `apps/web` initialisé (React 18 + TS + Vite + Tailwind v3 + Lucide). `apps/desktop/src-tauri` sera ajouté au workspace en Phase 4.
