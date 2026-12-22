@@ -9,6 +9,14 @@ pub struct DetectedGame {
     pub game_name: String,
     pub width: u32,
     pub height: u32,
+    pub window_left: i32,
+    pub window_top: i32,
+    pub monitor_output_idx: u32,
+    pub monitor_left: i32,
+    pub monitor_top: i32,
+    pub monitor_width: u32,
+    pub monitor_height: u32,
+    pub is_fullscreen_or_borderless: bool,
 }
 
 const EXCLUDED_EXES: &[&str] = &[
@@ -156,13 +164,17 @@ pub fn detect_active_game(custom_aliases: &HashMap<String, String>) -> Option<De
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let is_fullscreen_or_borderless = if GetMonitorInfoW(monitor, &mut mon_info).as_bool() {
-            let mw = (mon_info.rcMonitor.right - mon_info.rcMonitor.left).max(1) as u32;
-            let mh = (mon_info.rcMonitor.bottom - mon_info.rcMonitor.top).max(1) as u32;
-            width >= mw.saturating_sub(16) && height >= mh.saturating_sub(16)
-        } else {
-            false
-        };
+        let (is_fullscreen_or_borderless, mon_left, mon_top, mon_w, mon_h, monitor_output_idx) =
+            if GetMonitorInfoW(monitor, &mut mon_info).as_bool() {
+                let r = mon_info.rcMonitor;
+                let mw = (r.right - r.left).max(1) as u32;
+                let mh = (r.bottom - r.top).max(1) as u32;
+                let fs = width >= mw.saturating_sub(16) && height >= mh.saturating_sub(16);
+                let out_idx = resolve_dxgi_output_index(&r);
+                (fs, r.left, r.top, mw, mh, out_idx)
+            } else {
+                (false, 0, 0, width, height, 0)
+            };
 
         let is_explicit_alias = custom_aliases
             .keys()
@@ -185,8 +197,44 @@ pub fn detect_active_game(custom_aliases: &HashMap<String, String>) -> Option<De
             game_name,
             width,
             height,
+            window_left: rect.left,
+            window_top: rect.top,
+            monitor_output_idx,
+            monitor_left: mon_left,
+            monitor_top: mon_top,
+            monitor_width: mon_w,
+            monitor_height: mon_h,
+            is_fullscreen_or_borderless,
         })
     }
+}
+
+#[cfg(windows)]
+unsafe fn resolve_dxgi_output_index(mon_rect: &windows::Win32::Foundation::RECT) -> u32 {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+    let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+        return 0;
+    };
+    let mut adapter_idx = 0u32;
+    while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+        let mut out_idx = 0u32;
+        while let Ok(output) = adapter.EnumOutputs(out_idx) {
+            if let Ok(desc) = output.GetDesc() {
+                let c = desc.DesktopCoordinates;
+                if c.left == mon_rect.left
+                    && c.top == mon_rect.top
+                    && c.right == mon_rect.right
+                    && c.bottom == mon_rect.bottom
+                {
+                    return out_idx;
+                }
+            }
+            out_idx += 1;
+        }
+        adapter_idx += 1;
+    }
+    0
 }
 
 #[cfg(not(windows))]

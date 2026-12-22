@@ -8,8 +8,10 @@ use shared::{
     ResumableUploadInitResponse, UploadQueueStatus,
 };
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Notify;
 
 use crate::credentials::get_session_token;
@@ -198,10 +200,10 @@ impl UploadQueue {
             .trim_end_matches('/')
             .to_string();
 
-        let file_bytes = tokio::fs::read(&item.temp_file_path)
+        let total_size = tokio::fs::metadata(&item.temp_file_path)
             .await
-            .map_err(|e| format!("Lecture fichier temporaire échouée: {e}"))?;
-        let total_size = file_bytes.len() as i64;
+            .map_err(|e| format!("Lecture métadonnées fichier temporaire échouée: {e}"))?
+            .len() as i64;
         item.file_size_bytes = total_size;
 
         let (mime_type, ext) = match item.media_type {
@@ -251,10 +253,15 @@ impl UploadQueue {
             item.assigned_drive_file_id = init_resp.drive_file_id;
         }
 
-        // Step 2: Upload file directly to Google Drive resumable URL (chunked with resume)
+        // Step 2: Stream file directly from disk in 4 MiB chunks to Google Drive resumable URL
         let upload_url = item.resumable_url.clone().unwrap();
         let drive_file_id = self
-            .upload_to_drive_resumable(&upload_url, mime_type, &file_bytes)
+            .upload_to_drive_resumable(
+                &upload_url,
+                mime_type,
+                &item.temp_file_path,
+                total_size as usize,
+            )
             .await?;
 
         // Step 3: Confirm metadata + thumbnail to ClipThat server
@@ -314,9 +321,9 @@ impl UploadQueue {
         &self,
         upload_url: &str,
         mime_type: &str,
-        data: &[u8],
+        file_path: &Path,
+        total: usize,
     ) -> Result<String, String> {
-        let total = data.len();
         if total == 0 {
             return Err("Fichier vide".to_string());
         }
@@ -347,11 +354,24 @@ impl UploadQueue {
             }
         }
 
-        // Upload in 4 MiB chunks (multiple of 256 KiB as required by Google Drive resumable API)
+        // Stream directly from disk in 4 MiB chunks (multiple of 256 KiB as required by Google Drive API)
+        let mut file = tokio::fs::File::open(file_path)
+            .await
+            .map_err(|e| format!("Ouverture fichier temporaire échouée: {e}"))?;
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset as u64))
+                .await
+                .map_err(|e| format!("Seek fichier temporaire échoué: {e}"))?;
+        }
+
         const CHUNK_SIZE: usize = 4 * 1024 * 1024;
         while offset < total {
-            let end = (offset + CHUNK_SIZE).min(total);
-            let chunk = data[offset..end].to_vec();
+            let chunk_len = (total - offset).min(CHUNK_SIZE);
+            let mut chunk = vec![0u8; chunk_len];
+            file.read_exact(&mut chunk)
+                .await
+                .map_err(|e| format!("Lecture chunk disque échouée: {e}"))?;
+            let end = offset + chunk_len;
             let content_range = format!("bytes {}-{}/{}", offset, end - 1, total);
 
             let resp = self

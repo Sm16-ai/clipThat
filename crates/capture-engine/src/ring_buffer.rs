@@ -11,18 +11,29 @@ pub struct EncodedChunk {
     pub bytes: Vec<u8>,
 }
 
+/// Default memory cap for compressed video ring buffer (240 MiB — covers >60s at 1440p60 16-22 Mbps).
+pub const DEFAULT_VIDEO_RING_MAX_BYTES: usize = 240 * 1024 * 1024;
+
 /// Single circular RAM buffer holding keyframe-aligned encoded video chunks.
-/// Capacity is calibrated to `max(short_clip_secs, long_clip_secs) + 2` seconds.
+/// Capacity is calibrated to `max(short_clip_secs, long_clip_secs) + 2` seconds and strictly bounded in bytes.
 #[derive(Debug)]
 pub struct VideoRingBuffer {
     max_duration: Duration,
+    max_bytes: usize,
+    total_bytes: usize,
     chunks: VecDeque<EncodedChunk>,
 }
 
 impl VideoRingBuffer {
     pub fn new(max_seconds: u32) -> Self {
+        Self::with_max_bytes(max_seconds, DEFAULT_VIDEO_RING_MAX_BYTES)
+    }
+
+    pub fn with_max_bytes(max_seconds: u32, max_bytes: usize) -> Self {
         Self {
             max_duration: Duration::from_secs(max_seconds.max(5) as u64 + 2),
+            max_bytes: max_bytes.max(1024),
+            total_bytes: 0,
             chunks: VecDeque::new(),
         }
     }
@@ -34,20 +45,34 @@ impl VideoRingBuffer {
 
     pub fn clear(&mut self) {
         self.chunks.clear();
+        self.total_bytes = 0;
     }
 
     pub fn push(&mut self, chunk: EncodedChunk) {
+        self.total_bytes += chunk.bytes.len();
         self.chunks.push_back(chunk);
         self.evict_old();
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     fn evict_old(&mut self) {
         let Some(latest) = self.chunks.back().map(|c| c.timestamp) else {
             return;
         };
-        while let Some(front) = self.chunks.front() {
-            if latest.saturating_duration_since(front.timestamp) > self.max_duration {
-                self.chunks.pop_front();
+        while self.chunks.len() > 1 {
+            let too_old = self
+                .chunks
+                .front()
+                .map(|f| latest.saturating_duration_since(f.timestamp) > self.max_duration)
+                .unwrap_or(false);
+            let too_large = self.total_bytes > self.max_bytes;
+            if too_old || too_large {
+                if let Some(popped) = self.chunks.pop_front() {
+                    self.total_bytes = self.total_bytes.saturating_sub(popped.bytes.len());
+                }
             } else {
                 break;
             }
@@ -319,5 +344,21 @@ mod tests {
         rai[4] = 0x07; // adaptation field length
         rai[5] = 0x40; // random access indicator
         assert!(ts_chunk_contains_keyframe(&rai));
+    }
+
+    #[test]
+    fn video_ring_buffer_enforces_hard_ram_byte_cap() {
+        let mut rb = VideoRingBuffer::with_max_bytes(60, 2_000);
+        let base = Instant::now();
+        for i in 0u64..10 {
+            rb.push(EncodedChunk {
+                timestamp: base + Duration::from_millis(i * 100),
+                duration_ms: 100,
+                is_keyframe: true,
+                bytes: vec![1u8; 500],
+            });
+        }
+        assert!(rb.total_bytes() <= 2_000);
+        assert_eq!(rb.chunk_count(), 4);
     }
 }

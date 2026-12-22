@@ -91,11 +91,13 @@ pub fn save_screenshot_thumbnail(
     Ok(())
 }
 
-/// Starts a `Windows.Graphics.Capture` session strictly targeting the given game `HWND`.
+/// Starts a `Windows.Graphics.Capture` session strictly targeting the given game `HWND`,
+/// rate-limited to `target_fps` so high-refresh displays (240-500 Hz) never saturate GPU Copy/3D engines.
 /// Never falls back to capturing the desktop/monitor.
 #[cfg(windows)]
 pub fn run_wgc_window_capture<F>(
     hwnd_raw: isize,
+    target_fps: u32,
     stop_flag: Arc<AtomicBool>,
     latest_frame: Arc<Mutex<Option<Arc<CapturedFrame>>>>,
     mut on_frame: F,
@@ -188,10 +190,23 @@ where
         let mut staging: Option<ID3D11Texture2D> = None;
         let mut cur_w = 0u32;
         let mut cur_h = 0u32;
+        let min_interval = std::time::Duration::from_secs_f64(1.0 / target_fps.clamp(30, 120) as f64);
+        let mut last_copy: Option<std::time::Instant> = None;
 
         while !stop_flag.load(Ordering::Relaxed) {
             match frame_pool.TryGetNextFrame() {
                 Ok(frame) => {
+                    // Strictly cap GPU CopyResource + Map + memcpy to target_fps (anti 240-500 Hz saturation)
+                    let now = std::time::Instant::now();
+                    let too_soon = last_copy
+                        .map(|prev| now.duration_since(prev) < min_interval)
+                        .unwrap_or(false);
+                    if too_soon {
+                        let _ = frame.Close();
+                        continue;
+                    }
+                    last_copy = Some(now);
+
                     if let Ok(surface) = frame.Surface() {
                         if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
                             if let Ok(src_tex) = access.GetInterface::<ID3D11Texture2D>() {
@@ -270,6 +285,7 @@ where
 #[cfg(not(windows))]
 pub fn run_wgc_window_capture<F>(
     _hwnd_raw: isize,
+    _target_fps: u32,
     _stop_flag: Arc<AtomicBool>,
     _latest_frame: Arc<Mutex<Option<Arc<CapturedFrame>>>>,
     _on_frame: F,
@@ -277,6 +293,58 @@ pub fn run_wgc_window_capture<F>(
 where
     F: FnMut(Arc<CapturedFrame>) + Send + 'static,
 {
+    Err(CaptureError::NoActiveGame)
+}
+
+/// Captures a single on-demand lossless game frame via WGC (used for `F7` screenshots when
+/// continuous video runs on 100% GPU `ddagrab`, keeping 0% WGC overhead between screenshots).
+#[cfg(windows)]
+pub fn capture_single_wgc_frame(
+    hwnd_raw: isize,
+    timeout: std::time::Duration,
+) -> CaptureResult<CapturedFrame> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let captured_slot: Arc<Mutex<Option<Arc<CapturedFrame>>>> = Arc::new(Mutex::new(None));
+    let fallback_slot: Arc<Mutex<Option<Arc<CapturedFrame>>>> = Arc::new(Mutex::new(None));
+
+    let stop_timer = stop.clone();
+    let deadline = std::time::Instant::now() + timeout;
+    std::thread::spawn(move || {
+        while !stop_timer.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        stop_timer.store(true, Ordering::Relaxed);
+    });
+
+    let stop_cb = stop.clone();
+    let fb_cb = fallback_slot.clone();
+    let _ = run_wgc_window_capture(hwnd_raw, 60, stop, captured_slot.clone(), move |frame| {
+        if !is_frame_all_black(&frame.bgra, frame.width, frame.height) {
+            stop_cb.store(true, Ordering::Relaxed);
+        } else {
+            let mut fb = fb_cb.lock();
+            if fb.is_none() {
+                *fb = Some(frame);
+            }
+        }
+    });
+
+    if let Some(frame) = captured_slot.lock().clone() {
+        return Ok((*frame).clone());
+    }
+    if let Some(frame) = fallback_slot.lock().clone() {
+        return Ok((*frame).clone());
+    }
+    Err(CaptureError::CaptureBlocked(
+        "Impossible de capturer une image du jeu".to_string(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn capture_single_wgc_frame(
+    _hwnd_raw: isize,
+    _timeout: std::time::Duration,
+) -> CaptureResult<CapturedFrame> {
     Err(CaptureError::NoActiveGame)
 }
 

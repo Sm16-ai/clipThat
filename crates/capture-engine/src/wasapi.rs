@@ -457,7 +457,7 @@ pub fn generate_clip_thumbnail(
         "-i",
         &video_path.to_string_lossy(),
         "-vf",
-        "thumbnail=n=24,scale=640:-2",
+        "thumbnail=n=6,scale=640:-2",
         "-frames:v",
         "1",
         "-q:v",

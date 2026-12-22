@@ -6,14 +6,16 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::editor::probe_media;
 use crate::encoder::{
-    configure_hidden_command, detect_best_encoder, encoder_hq_rate_args, encoder_name,
-    quality_bitrate_plan, resolution_scale_filter,
+    build_ddagrab_ffmpeg_args, configure_hidden_command, detect_best_encoder,
+    detect_ddagrab_support, encoder_live_capture_args, encoder_name, live_capture_bitrate_plan,
+    resolution_scale_filter,
 };
 use crate::game_detect::{detect_active_game, find_process_pid_by_name, DetectedGame};
 use crate::hotkeys::{parse_vk, start_global_hotkeys, HotkeyAction, HotkeyBindings};
@@ -24,8 +26,8 @@ use crate::ring_buffer::{
 use crate::sounds::{play_feedback_sound, FeedbackSound};
 use crate::wasapi::{generate_clip_thumbnail, mux_multitrack_clip};
 use crate::wgc::{
-    is_frame_all_black, run_wgc_window_capture, save_screenshot_frame, save_screenshot_thumbnail,
-    CapturedFrame,
+    capture_single_wgc_frame, is_frame_all_black, run_wgc_window_capture, save_screenshot_frame,
+    save_screenshot_thumbnail, CapturedFrame,
 };
 
 #[derive(Debug, Clone)]
@@ -42,6 +44,29 @@ pub struct CapturedArtifact {
     pub height: i32,
     pub fps: Option<f32>,
     pub audio_tracks: i32,
+}
+
+/// RAII wrapper ensuring an `ffmpeg.exe` child process is always terminated and reaped on drop
+/// so no orphan/zombie capture processes can ever accumulate.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
 }
 
 fn derive_ffprobe_path(ffmpeg_path: &str) -> String {
@@ -74,6 +99,7 @@ pub struct CaptureManager {
     ffmpeg_path: String,
     ffprobe_path: String,
     detected_encoder: String,
+    ddagrab_available: bool,
 }
 
 impl CaptureManager {
@@ -87,6 +113,7 @@ impl CaptureManager {
             .short_clip_secs
             .max(initial_config.capture.long_clip_secs);
         let detected_encoder = detect_best_encoder(&ffmpeg_path);
+        let ddagrab_available = detect_ddagrab_support(&ffmpeg_path, &detected_encoder);
         let ffprobe_path = derive_ffprobe_path(&ffmpeg_path);
 
         let bindings = Arc::new(Mutex::new(HotkeyBindings {
@@ -114,6 +141,7 @@ impl CaptureManager {
             ffmpeg_path,
             ffprobe_path,
             detected_encoder,
+            ddagrab_available,
         });
 
         let (artifact_tx, artifact_rx) = mpsc::unbounded_channel();
@@ -204,14 +232,23 @@ impl CaptureManager {
 
     fn game_watch_loop(self: Arc<Self>) {
         let mut session_stop: Option<Arc<AtomicBool>> = None;
+        let mut video_thread: Option<JoinHandle<()>> = None;
         let mut current_hwnd: Option<isize> = None;
+
+        let stop_previous = |stop_opt: &mut Option<Arc<AtomicBool>>,
+                             handle_opt: &mut Option<JoinHandle<()>>| {
+            if let Some(stop) = stop_opt.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            if let Some(handle) = handle_opt.take() {
+                let _ = handle.join();
+            }
+        };
 
         while !self.stop_all.load(Ordering::Relaxed) {
             let restart_now = self.session_restart.swap(false, Ordering::Relaxed);
             if restart_now {
-                if let Some(stop) = session_stop.take() {
-                    stop.store(true, Ordering::Relaxed);
-                }
+                stop_previous(&mut session_stop, &mut video_thread);
                 current_hwnd = None;
             }
 
@@ -223,9 +260,7 @@ impl CaptureManager {
                     // Still capturing same game
                 }
                 (Some(game), _) => {
-                    if let Some(stop) = session_stop.take() {
-                        stop.store(true, Ordering::Relaxed);
-                    }
+                    stop_previous(&mut session_stop, &mut video_thread);
                     self.video_rb.lock().clear();
                     self.game_audio_rb.lock().clear();
                     self.mic_audio_rb.lock().clear();
@@ -245,12 +280,10 @@ impl CaptureManager {
                         st.last_error = None;
                     }
 
-                    self.start_game_session(game, stop);
+                    video_thread = Some(self.start_game_session(game, stop));
                 }
                 (None, Some(_)) => {
-                    if let Some(stop) = session_stop.take() {
-                        stop.store(true, Ordering::Relaxed);
-                    }
+                    stop_previous(&mut session_stop, &mut video_thread);
                     current_hwnd = None;
                     *self.active_game.lock() = None;
                     *self.latest_frame.lock() = None;
@@ -267,12 +300,10 @@ impl CaptureManager {
             std::thread::sleep(Duration::from_millis(1200));
         }
 
-        if let Some(stop) = session_stop.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
+        stop_previous(&mut session_stop, &mut video_thread);
     }
 
-    fn start_game_session(&self, game: DetectedGame, stop: Arc<AtomicBool>) {
+    fn start_game_session(&self, game: DetectedGame, stop: Arc<AtomicBool>) -> JoinHandle<()> {
         let cfg = self.config.lock().clone();
         let ffmpeg_path = self.ffmpeg_path.clone();
         let enc = encoder_name(cfg.video.encoder, &self.detected_encoder);
@@ -282,111 +313,7 @@ impl CaptureManager {
 
         let video_rb = self.video_rb.clone();
         let latest_frame = self.latest_frame.clone();
-        let session_frame: Arc<Mutex<Option<Arc<CapturedFrame>>>> = Arc::new(Mutex::new(None));
         let status_ref = self.status.clone();
-
-        // Thread 1: WGC capture producer (never blocks on FFmpeg pipe writes)
-        let stop_wgc = stop.clone();
-        let sf_writer = session_frame.clone();
-        let lf_wgc = latest_frame.clone();
-        let st_wgc = status_ref.clone();
-        let hwnd = game.hwnd;
-        std::thread::spawn(move || {
-            let res = run_wgc_window_capture(hwnd, stop_wgc.clone(), lf_wgc, move |frame| {
-                *sf_writer.lock() = Some(frame);
-            });
-            if let Err(e) = res {
-                let mut st = st_wgc.lock();
-                st.state = CaptureState::Error;
-                st.last_error = Some(e.to_string());
-                stop_wgc.store(true, Ordering::Relaxed);
-            }
-        });
-
-        // Thread 2: Monotonic wall-clock Frame Pacer -> FFmpeg HQ CFR MPEG-TS encoder
-        let stop_pacer = stop.clone();
-        std::thread::spawn(move || {
-            let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
-            let mut active_enc: Option<(u32, u32, Child, ChildStdin, Arc<AtomicBool>)> = None;
-            let mut next_tick = Instant::now();
-
-            while !stop_pacer.load(Ordering::Relaxed) {
-                let frame_opt = session_frame.lock().clone();
-                let Some(frame) = frame_opt else {
-                    std::thread::sleep(Duration::from_millis(8));
-                    next_tick = Instant::now();
-                    continue;
-                };
-
-                // Spawn or restart FFmpeg if this is the first frame or WGC texture dimensions changed
-                let needs_spawn = match &active_enc {
-                    Some((w, h, _, _, _)) => *w != frame.width || *h != frame.height,
-                    None => true,
-                };
-                if needs_spawn {
-                    if let Some((_, _, mut old_child, old_stdin, old_stop)) = active_enc.take() {
-                        old_stop.store(true, Ordering::Relaxed);
-                        drop(old_stdin);
-                        let _ = old_child.kill();
-                        let _ = old_child.wait();
-                    }
-
-                    match spawn_mpegts_encoder(
-                        &ffmpeg_path,
-                        frame.width,
-                        frame.height,
-                        fps,
-                        resolution,
-                        user_bitrate,
-                        &enc,
-                        video_rb.clone(),
-                        stop_pacer.clone(),
-                    ) {
-                        Ok((child, stdin, reader_stop)) => {
-                            active_enc = Some((frame.width, frame.height, child, stdin, reader_stop));
-                            next_tick = Instant::now();
-                        }
-                        Err(err) => {
-                            status_ref.lock().last_error = Some(err);
-                            std::thread::sleep(Duration::from_millis(500));
-                            continue;
-                        }
-                    }
-                }
-
-                // Pace writes on monotonic clock so video duration matches wall-clock 1:1
-                let now = Instant::now();
-                if now < next_tick {
-                    std::thread::sleep(next_tick - now);
-                }
-
-                if let Some((_, _, _, ref mut stdin, _)) = active_enc {
-                    if stdin.write_all(&frame.bgra).is_err() {
-                        if let Some((_, _, mut old_child, old_stdin, old_stop)) = active_enc.take() {
-                            old_stop.store(true, Ordering::Relaxed);
-                            drop(old_stdin);
-                            let _ = old_child.kill();
-                            let _ = old_child.wait();
-                        }
-                        continue;
-                    }
-                }
-
-                // Advance target tick; if pipe lagged behind, re-anchor to now so wall-clock stays 1:1
-                let after = Instant::now();
-                next_tick += frame_interval;
-                if next_tick + frame_interval < after {
-                    next_tick = after;
-                }
-            }
-
-            if let Some((_, _, mut child, stdin, reader_stop)) = active_enc.take() {
-                reader_stop.store(true, Ordering::Relaxed);
-                drop(stdin);
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        });
 
         // Start WASAPI multi-track audio capture threads (Windows)
         #[cfg(windows)]
@@ -420,6 +347,187 @@ impl CaptureManager {
                 });
             }
         }
+
+        let use_ddagrab = self.ddagrab_available && (enc == "h264_nvenc" || enc == "hevc_nvenc");
+        if use_ddagrab {
+            // PRIMARY PATH: 100% GPU zero-copy DXGI Desktop Duplication (ddagrab) -> D3D11 -> NVENC
+            // Zero continuous WGC thread, zero raw BGRA pipe, zero CPU swscale, zero RAM frame copies!
+            let stop_video = stop.clone();
+            std::thread::spawn(move || {
+                let crop_region = if !game.is_fullscreen_or_borderless {
+                    let ox = (game.window_left - game.monitor_left).max(0);
+                    let oy = (game.window_top - game.monitor_top).max(0);
+                    let max_w = game.monitor_width.saturating_sub(ox as u32);
+                    let max_h = game.monitor_height.saturating_sub(oy as u32);
+                    let w = game.width.min(max_w);
+                    let h = game.height.min(max_h);
+                    if w >= 320 && h >= 240 {
+                        Some((ox, oy, w, h))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let src_h = crop_region.map(|(_, _, _, h)| h).unwrap_or(game.monitor_height);
+                let args = build_ddagrab_ffmpeg_args(
+                    game.monitor_output_idx,
+                    crop_region,
+                    src_h,
+                    fps,
+                    resolution,
+                    user_bitrate,
+                    &enc,
+                );
+
+                let mut cmd = Command::new(&ffmpeg_path);
+                configure_hidden_command(&mut cmd);
+                cmd.args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let mut st = status_ref.lock();
+                        st.state = CaptureState::Error;
+                        st.last_error = Some(format!("Impossible de lancer FFmpeg ddagrab: {e}"));
+                        return;
+                    }
+                };
+
+                let stdout = child.stdout.take();
+                let mut guard = ChildGuard::new(child);
+                let stop_reader = stop_video.clone();
+                let rb_reader = video_rb.clone();
+
+                let reader_handle = stdout.map(|out| {
+                    std::thread::spawn(move || {
+                        read_mpegts_into_ring_buffer(out, rb_reader, stop_reader);
+                    })
+                });
+
+                // Poll stop flag cleanly; terminate ffmpeg immediately when game closes or config changes
+                while !stop_video.load(Ordering::Relaxed) {
+                    if let Some(ref mut c) = guard.0 {
+                        if let Ok(Some(_)) = c.try_wait() {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+
+                guard.kill_and_wait();
+                if let Some(rh) = reader_handle {
+                    let _ = rh.join();
+                }
+            })
+        } else {
+            // FALLBACK PATH: Rate-limited WGC (strictly capped to target_fps) + bounded pipe (-thread_queue_size 4)
+            let session_frame: Arc<Mutex<Option<Arc<CapturedFrame>>>> = Arc::new(Mutex::new(None));
+            let stop_wgc = stop.clone();
+            let sf_writer = session_frame.clone();
+            let lf_wgc = latest_frame;
+            let st_wgc = status_ref.clone();
+            let hwnd = game.hwnd;
+            std::thread::spawn(move || {
+                let res =
+                    run_wgc_window_capture(hwnd, fps, stop_wgc.clone(), lf_wgc, move |frame| {
+                        *sf_writer.lock() = Some(frame);
+                    });
+                if let Err(e) = res {
+                    let mut st = st_wgc.lock();
+                    st.state = CaptureState::Error;
+                    st.last_error = Some(e.to_string());
+                    stop_wgc.store(true, Ordering::Relaxed);
+                }
+            });
+
+            let stop_pacer = stop;
+            std::thread::spawn(move || {
+                let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
+                let mut active_enc: Option<(u32, u32, ChildGuard, ChildStdin, Arc<AtomicBool>)> =
+                    None;
+                let mut next_tick = Instant::now();
+
+                while !stop_pacer.load(Ordering::Relaxed) {
+                    let frame_opt = session_frame.lock().clone();
+                    let Some(frame) = frame_opt else {
+                        std::thread::sleep(Duration::from_millis(8));
+                        next_tick = Instant::now();
+                        continue;
+                    };
+
+                    let needs_spawn = match &active_enc {
+                        Some((w, h, _, _, _)) => *w != frame.width || *h != frame.height,
+                        None => true,
+                    };
+                    if needs_spawn {
+                        if let Some((_, _, mut old_guard, old_stdin, old_stop)) = active_enc.take()
+                        {
+                            old_stop.store(true, Ordering::Relaxed);
+                            drop(old_stdin);
+                            old_guard.kill_and_wait();
+                        }
+
+                        match spawn_rawvideo_fallback_encoder(
+                            &ffmpeg_path,
+                            frame.width,
+                            frame.height,
+                            fps,
+                            resolution,
+                            user_bitrate,
+                            &enc,
+                            video_rb.clone(),
+                            stop_pacer.clone(),
+                        ) {
+                            Ok((guard, stdin, reader_stop)) => {
+                                active_enc =
+                                    Some((frame.width, frame.height, guard, stdin, reader_stop));
+                                next_tick = Instant::now();
+                            }
+                            Err(err) => {
+                                status_ref.lock().last_error = Some(err);
+                                std::thread::sleep(Duration::from_millis(500));
+                                continue;
+                            }
+                        }
+                    }
+
+                    let now = Instant::now();
+                    if now < next_tick {
+                        std::thread::sleep(next_tick - now);
+                    }
+
+                    if let Some((_, _, _, ref mut stdin, _)) = active_enc {
+                        if stdin.write_all(&frame.bgra).is_err() {
+                            if let Some((_, _, mut old_guard, old_stdin, old_stop)) =
+                                active_enc.take()
+                            {
+                                old_stop.store(true, Ordering::Relaxed);
+                                drop(old_stdin);
+                                old_guard.kill_and_wait();
+                            }
+                            continue;
+                        }
+                    }
+
+                    let after = Instant::now();
+                    next_tick += frame_interval;
+                    if next_tick + frame_interval < after {
+                        next_tick = after;
+                    }
+                }
+
+                if let Some((_, _, mut guard, stdin, reader_stop)) = active_enc.take() {
+                    reader_stop.store(true, Ordering::Relaxed);
+                    drop(stdin);
+                    guard.kill_and_wait();
+                }
+            })
+        }
     }
 
     fn handle_hotkey(
@@ -446,36 +554,31 @@ impl CaptureManager {
 
         match action {
             HotkeyAction::Screenshot => {
-                // Wait briefly up to 400ms if current frame is missing or all-black
-                let mut frame_opt = self.latest_frame.lock().clone();
-                let wait_start = Instant::now();
-                while wait_start.elapsed() < Duration::from_millis(400) {
-                    let valid = frame_opt
-                        .as_ref()
-                        .map(|f| !is_frame_all_black(&f.bgra, f.width, f.height))
-                        .unwrap_or(false);
-                    if valid {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                    frame_opt = self.latest_frame.lock().clone();
-                }
-
-                let Some(frame) = frame_opt else {
-                    play_feedback_sound(
-                        FeedbackSound::Error,
-                        cfg.feedback.sounds_enabled,
-                        cfg.feedback.sound_volume,
-                    );
-                    return;
-                };
-
-                // Immediate non-blocking confirmation sound before PNG/JPEG encoding
+                // Immediate non-blocking confirmation sound on hotkey receipt
                 play_feedback_sound(
                     FeedbackSound::Screenshot,
                     cfg.feedback.sounds_enabled,
                     cfg.feedback.sound_volume,
                 );
+
+                // Use cached non-black frame if WGC fallback is active, otherwise grab a single frame on demand
+                let cached = self.latest_frame.lock().clone().filter(|f| {
+                    !is_frame_all_black(&f.bgra, f.width, f.height)
+                });
+                let frame = match cached {
+                    Some(arc_f) => (*arc_f).clone(),
+                    None => match capture_single_wgc_frame(game.hwnd, Duration::from_millis(600)) {
+                        Ok(f) => f,
+                        Err(_) => {
+                            play_feedback_sound(
+                                FeedbackSound::Error,
+                                cfg.feedback.sounds_enabled,
+                                cfg.feedback.sound_volume,
+                            );
+                            return;
+                        }
+                    },
+                };
 
                 let ext = match cfg.capture.screenshot_format {
                     ScreenshotFormat::Png => "png",
@@ -621,6 +724,7 @@ impl CaptureManager {
                     return;
                 }
 
+                // Pure stream-copy video muxing (-c:v copy, zero video re-encoding)
                 self.status.lock().state = CaptureState::Saving;
                 let mux_res = mux_multitrack_clip(
                     &self.ffmpeg_path,
@@ -654,7 +758,6 @@ impl CaptureManager {
                         4,
                     ));
 
-                // Regenerate thumbnail using exact probed duration if needed
                 if !thumb_path.exists()
                     || std::fs::metadata(&thumb_path)
                         .map(|m| m.len() < 256)
@@ -691,8 +794,43 @@ impl CaptureManager {
     }
 }
 
+fn read_mpegts_into_ring_buffer<R: Read>(
+    mut out: R,
+    video_rb: Arc<Mutex<VideoRingBuffer>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    const TS_PKT: usize = 188;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut pending: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut last_flush = Instant::now();
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        match out.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                let aligned_len = (pending.len() / TS_PKT) * TS_PKT;
+                if aligned_len >= TS_PKT && last_flush.elapsed() >= Duration::from_millis(300) {
+                    let elapsed_ms = last_flush.elapsed().as_millis() as u32;
+                    let remainder = pending.split_off(aligned_len);
+                    let chunk_bytes = std::mem::replace(&mut pending, remainder);
+                    let is_kf = ts_chunk_contains_keyframe(&chunk_bytes);
+                    video_rb.lock().push(EncodedChunk {
+                        timestamp: Instant::now(),
+                        duration_ms: elapsed_ms.max(50),
+                        is_keyframe: is_kf,
+                        bytes: chunk_bytes,
+                    });
+                    last_flush = Instant::now();
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn spawn_mpegts_encoder(
+fn spawn_rawvideo_fallback_encoder(
     ffmpeg_path: &str,
     src_w: u32,
     src_h: u32,
@@ -702,9 +840,9 @@ fn spawn_mpegts_encoder(
     enc: &str,
     video_rb: Arc<Mutex<VideoRingBuffer>>,
     session_stop: Arc<AtomicBool>,
-) -> Result<(Child, ChildStdin, Arc<AtomicBool>), String> {
+) -> Result<(ChildGuard, ChildStdin, Arc<AtomicBool>), String> {
     let (target_kbps, maxrate_kbps, bufsize_kbps, cq) =
-        quality_bitrate_plan(resolution, fps, user_bitrate_kbps);
+        live_capture_bitrate_plan(resolution, fps, user_bitrate_kbps);
     let mut vf_parts = vec!["setpts=PTS-STARTPTS".to_string()];
     if let Some(scale) = resolution_scale_filter(resolution, src_w, src_h) {
         vf_parts.push(scale);
@@ -714,6 +852,8 @@ fn spawn_mpegts_encoder(
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
+        "-thread_queue_size".to_string(),
+        "4".to_string(),
         "-use_wallclock_as_timestamps".to_string(),
         "1".to_string(),
         "-f".to_string(),
@@ -729,7 +869,7 @@ fn spawn_mpegts_encoder(
         "-c:v".to_string(),
         enc.to_string(),
     ];
-    args.extend(encoder_hq_rate_args(
+    args.extend(encoder_live_capture_args(
         enc,
         target_kbps,
         maxrate_kbps,
@@ -771,42 +911,23 @@ fn spawn_mpegts_encoder(
     let stdout = child.stdout.take();
     let reader_stop = Arc::new(AtomicBool::new(false));
 
-    if let Some(mut out) = stdout {
+    if let Some(out) = stdout {
         let stop_r = reader_stop.clone();
         let stop_s = session_stop;
         std::thread::spawn(move || {
-            const TS_PKT: usize = 188;
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut pending: Vec<u8> = Vec::with_capacity(256 * 1024);
-            let mut last_flush = Instant::now();
-
-            while !stop_r.load(Ordering::Relaxed) && !stop_s.load(Ordering::Relaxed) {
-                match out.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        pending.extend_from_slice(&buf[..n]);
-                        // Keep MPEG-TS chunks strictly aligned to 188-byte packet boundaries
-                        let aligned_len = (pending.len() / TS_PKT) * TS_PKT;
-                        if aligned_len >= TS_PKT && last_flush.elapsed() >= Duration::from_millis(300)
-                        {
-                            let elapsed_ms = last_flush.elapsed().as_millis() as u32;
-                            let remainder = pending.split_off(aligned_len);
-                            let chunk_bytes = std::mem::replace(&mut pending, remainder);
-                            let is_kf = ts_chunk_contains_keyframe(&chunk_bytes);
-                            video_rb.lock().push(EncodedChunk {
-                                timestamp: Instant::now(),
-                                duration_ms: elapsed_ms.max(50),
-                                is_keyframe: is_kf,
-                                bytes: chunk_bytes,
-                            });
-                            last_flush = Instant::now();
-                        }
-                    }
-                    Err(_) => break,
+            let combined = Arc::new(AtomicBool::new(false));
+            let c_clone = combined.clone();
+            let sr = stop_r.clone();
+            let ss = stop_s.clone();
+            std::thread::spawn(move || {
+                while !sr.load(Ordering::Relaxed) && !ss.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-            }
+                c_clone.store(true, Ordering::Relaxed);
+            });
+            read_mpegts_into_ring_buffer(out, video_rb, combined);
         });
     }
 
-    Ok((child, stdin, reader_stop))
+    Ok((ChildGuard::new(child), stdin, reader_stop))
 }

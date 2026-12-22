@@ -195,6 +195,286 @@ pub fn encoder_hq_rate_args(
     args
 }
 
+/// Computes lightweight in-game VBR rate control targets `(target_kbps, maxrate_kbps, bufsize_kbps, cq)`
+/// balanced for sharp 1440p60/Source quality while keeping NVENC strictly on its dedicated encode chip
+/// and RAM ring buffer bounded (~150-200 MB for 60s).
+pub fn live_capture_bitrate_plan(
+    res: VideoResolution,
+    fps: u32,
+    user_bitrate_kbps: u32,
+) -> (u32, u32, u32, u32) {
+    let high_fps = fps > 60;
+    let (base_kbps, min_maxrate, min_bufsize, cq) = match res {
+        VideoResolution::Native | VideoResolution::P1440 => {
+            if high_fps {
+                (20_000, 28_000, 40_000, 21)
+            } else {
+                (16_000, 22_000, 32_000, 21)
+            }
+        }
+        VideoResolution::P1080 => {
+            if high_fps {
+                (14_000, 20_000, 28_000, 21)
+            } else {
+                (12_000, 18_000, 24_000, 21)
+            }
+        }
+        VideoResolution::P720 => {
+            if high_fps {
+                (8_000, 12_000, 16_000, 22)
+            } else {
+                (6_000, 10_000, 12_000, 22)
+            }
+        }
+    };
+    let target = user_bitrate_kbps.max(base_kbps).clamp(2_500, 35_000);
+    let maxrate = ((target as u64 * 14) / 10)
+        .max(min_maxrate as u64)
+        .min(45_000) as u32;
+    let bufsize = (target * 2).max(min_bufsize).min(70_000);
+    (target, maxrate, bufsize, cq)
+}
+
+/// Lightweight real-time in-game encoder arguments: keeps `h264_nvenc` strictly on the dedicated
+/// Video Encode engine with ZERO CUDA / 3D shader load (`-preset p2 -multipass disabled -rc-lookahead 0
+/// -spatial-aq 0 -temporal-aq 0`).
+pub fn encoder_live_capture_args(
+    encoder: &str,
+    target_kbps: u32,
+    maxrate_kbps: u32,
+    bufsize_kbps: u32,
+    cq: u32,
+) -> Vec<String> {
+    match encoder {
+        "h264_nvenc" => vec![
+            "-preset".to_string(),
+            "p2".to_string(),
+            "-multipass".to_string(),
+            "disabled".to_string(),
+            "-rc".to_string(),
+            "vbr".to_string(),
+            "-cq".to_string(),
+            cq.to_string(),
+            "-b:v".to_string(),
+            format!("{target_kbps}k"),
+            "-maxrate".to_string(),
+            format!("{maxrate_kbps}k"),
+            "-bufsize".to_string(),
+            format!("{bufsize_kbps}k"),
+            "-rc-lookahead".to_string(),
+            "0".to_string(),
+            "-spatial-aq".to_string(),
+            "0".to_string(),
+            "-temporal-aq".to_string(),
+            "0".to_string(),
+        ],
+        "hevc_nvenc" => vec![
+            "-preset".to_string(),
+            "p2".to_string(),
+            "-multipass".to_string(),
+            "disabled".to_string(),
+            "-rc".to_string(),
+            "vbr".to_string(),
+            "-cq".to_string(),
+            (cq + 1).to_string(),
+            "-b:v".to_string(),
+            format!("{target_kbps}k"),
+            "-maxrate".to_string(),
+            format!("{maxrate_kbps}k"),
+            "-bufsize".to_string(),
+            format!("{bufsize_kbps}k"),
+            "-rc-lookahead".to_string(),
+            "0".to_string(),
+            "-spatial-aq".to_string(),
+            "0".to_string(),
+            "-temporal-aq".to_string(),
+            "0".to_string(),
+        ],
+        "h264_amf" => vec![
+            "-quality".to_string(),
+            "speed".to_string(),
+            "-usage".to_string(),
+            "lowlatency".to_string(),
+            "-rc".to_string(),
+            "vbr_peak".to_string(),
+            "-qp_i".to_string(),
+            cq.to_string(),
+            "-qp_p".to_string(),
+            (cq + 1).to_string(),
+            "-b:v".to_string(),
+            format!("{target_kbps}k"),
+            "-maxrate".to_string(),
+            format!("{maxrate_kbps}k"),
+            "-bufsize".to_string(),
+            format!("{bufsize_kbps}k"),
+        ],
+        "h264_qsv" => vec![
+            "-preset".to_string(),
+            "veryfast".to_string(),
+            "-global_quality".to_string(),
+            cq.to_string(),
+            "-b:v".to_string(),
+            format!("{target_kbps}k"),
+            "-maxrate".to_string(),
+            format!("{maxrate_kbps}k"),
+            "-bufsize".to_string(),
+            format!("{bufsize_kbps}k"),
+        ],
+        _ => vec![
+            "-preset".to_string(),
+            "superfast".to_string(),
+            "-tune".to_string(),
+            "zerolatency".to_string(),
+            "-crf".to_string(),
+            cq.to_string(),
+            "-maxrate".to_string(),
+            format!("{maxrate_kbps}k"),
+            "-bufsize".to_string(),
+            format!("{bufsize_kbps}k"),
+        ],
+    }
+}
+
+/// Builds FFmpeg arguments for 100% GPU zero-copy DXGI Desktop Duplication (`ddagrab`) -> D3D11 -> NVENC.
+/// When `resolution` is `Native` (Source) or already matches `src_h`, zero `-vf` / `hwdownload` / `swscale`
+/// is used so frames stay strictly in GPU VRAM from DXGI capture to NVENC bitstream output.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ddagrab_ffmpeg_args(
+    output_idx: u32,
+    crop_region: Option<(i32, i32, u32, u32)>,
+    src_h: u32,
+    fps: u32,
+    resolution: VideoResolution,
+    user_bitrate_kbps: u32,
+    encoder: &str,
+) -> Vec<String> {
+    let fps = fps.clamp(30, 120);
+    let (target_kbps, maxrate_kbps, bufsize_kbps, cq) =
+        live_capture_bitrate_plan(resolution, fps, user_bitrate_kbps);
+
+    let mut dda_opts = vec![
+        format!("output_idx={output_idx}"),
+        format!("framerate={fps}"),
+        "draw_mouse=1".to_string(),
+        "dup_frames=1".to_string(),
+    ];
+    if let Some((ox, oy, w, h)) = crop_region {
+        let ew = (w & !1).max(64);
+        let eh = (h & !1).max(64);
+        dda_opts.push(format!("offset_x={}", ox.max(0)));
+        dda_opts.push(format!("offset_y={}", oy.max(0)));
+        dda_opts.push(format!("video_size={ew}x{eh}"));
+    }
+    let lavfi_src = format!("ddagrab={}", dda_opts.join(":"));
+
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-init_hw_device".to_string(),
+        "d3d11va=dx".to_string(),
+        "-filter_hw_device".to_string(),
+        "dx".to_string(),
+        "-f".to_string(),
+        "lavfi".to_string(),
+        "-i".to_string(),
+        lavfi_src,
+    ];
+
+    // Zero-copy GPU path for Native/Source or matching resolution; only downscale if explicitly requested
+    let downscale_h = match resolution {
+        VideoResolution::P720 if src_h != 720 => Some(720),
+        VideoResolution::P1080 if src_h != 1080 => Some(1080),
+        VideoResolution::P1440 if src_h != 1440 => Some(1440),
+        _ => None,
+    };
+    if let Some(th) = downscale_h {
+        args.extend([
+            "-vf".to_string(),
+            format!("hwdownload,format=bgra,scale=-2:{th}:flags=fast_bilinear,format=nv12"),
+        ]);
+    }
+
+    args.extend(["-c:v".to_string(), encoder.to_string()]);
+    args.extend(encoder_live_capture_args(
+        encoder,
+        target_kbps,
+        maxrate_kbps,
+        bufsize_kbps,
+        cq,
+    ));
+    args.extend([
+        "-g".to_string(),
+        (fps * 2).to_string(),
+        "-keyint_min".to_string(),
+        fps.to_string(),
+        "-mpegts_flags".to_string(),
+        "+resend_headers".to_string(),
+        "-f".to_string(),
+        "mpegts".to_string(),
+        "pipe:1".to_string(),
+    ]);
+    args
+}
+
+/// Probes whether FFmpeg supports zero-copy `ddagrab` (D3D11) directly into NVENC on this Windows host.
+pub fn detect_ddagrab_support(ffmpeg_path: &str, encoder: &str) -> bool {
+    #[cfg(not(windows))]
+    {
+        let _ = (ffmpeg_path, encoder);
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        if encoder != "h264_nvenc" && encoder != "hevc_nvenc" {
+            return false;
+        }
+        let mut cmd = Command::new(ffmpeg_path);
+        configure_hidden_command(&mut cmd);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-init_hw_device",
+            "d3d11va=dx",
+            "-filter_hw_device",
+            "dx",
+            "-f",
+            "lavfi",
+            "-i",
+            "ddagrab=output_idx=0:framerate=30:draw_mouse=1",
+            "-frames:v",
+            "1",
+            "-c:v",
+            encoder,
+            "-preset",
+            "p2",
+            "-multipass",
+            "disabled",
+            "-rc-lookahead",
+            "0",
+            "-spatial-aq",
+            "0",
+            "-temporal-aq",
+            "0",
+            "-f",
+            "null",
+            "-",
+        ]);
+        match cmd.status() {
+            Ok(st) if st.success() => {
+                tracing::info!("Detected 100% GPU zero-copy ddagrab -> {} pipeline", encoder);
+                true
+            }
+            _ => {
+                tracing::warn!("ddagrab GPU pipeline unavailable, will use rate-limited WGC fallback");
+                false
+            }
+        }
+    }
+}
+
 /// Auto-detects the best available hardware H.264 encoder via FFmpeg (NVENC -> AMF -> QSV -> libx264).
 pub fn detect_best_encoder(ffmpeg_path: &str) -> String {
     for candidate in ["h264_nvenc", "h264_amf", "h264_qsv"] {
@@ -259,5 +539,69 @@ mod tests {
         assert!(resolution_scale_filter(VideoResolution::Native, 1921, 1080)
             .unwrap()
             .contains("trunc"));
+    }
+
+    #[test]
+    fn live_capture_nvenc_avoids_cuda_aq_and_ddagrab_stays_zero_copy_for_source_and_1440p() {
+        let (target, maxrate, bufsize, cq) =
+            live_capture_bitrate_plan(VideoResolution::P1440, 60, 12_000);
+        assert_eq!(target, 16_000);
+        assert!(maxrate >= 22_000);
+        assert_eq!(bufsize, 32_000);
+        assert_eq!(cq, 21);
+
+        let live_args = encoder_live_capture_args("h264_nvenc", target, maxrate, bufsize, cq);
+        assert!(live_args.contains(&"p2".to_string()));
+        assert!(live_args.contains(&"-multipass".to_string()));
+        assert!(live_args.contains(&"disabled".to_string()));
+        assert!(live_args.contains(&"-rc-lookahead".to_string()));
+        assert!(live_args.contains(&"-spatial-aq".to_string()));
+        assert!(live_args.contains(&"-temporal-aq".to_string()));
+        assert!(live_args.contains(&"21".to_string()));
+        assert!(live_args.contains(&"16000k".to_string()));
+        assert!(!live_args.contains(&"ll".to_string()));
+
+        // Source / 1440p on 1440p display -> pure GPU zero-copy (no -vf, no hwdownload)
+        let dda_source = build_ddagrab_ffmpeg_args(
+            0,
+            None,
+            1440,
+            60,
+            VideoResolution::Native,
+            16_000,
+            "h264_nvenc",
+        );
+        assert!(dda_source
+            .iter()
+            .any(|a| a == "ddagrab=output_idx=0:framerate=60:draw_mouse=1:dup_frames=1"));
+        assert!(!dda_source.contains(&"-vf".to_string()));
+        assert!(!dda_source.iter().any(|a| a.contains("hwdownload")));
+
+        let dda_1440 = build_ddagrab_ffmpeg_args(
+            1,
+            None,
+            1440,
+            60,
+            VideoResolution::P1440,
+            16_000,
+            "h264_nvenc",
+        );
+        assert!(dda_1440
+            .iter()
+            .any(|a| a == "ddagrab=output_idx=1:framerate=60:draw_mouse=1:dup_frames=1"));
+        assert!(!dda_1440.contains(&"-vf".to_string()));
+
+        // Explicit downscale 1080p on 1440p display -> applies fast_bilinear scale
+        let dda_1080 = build_ddagrab_ffmpeg_args(
+            0,
+            None,
+            1440,
+            60,
+            VideoResolution::P1080,
+            12_000,
+            "h264_nvenc",
+        );
+        assert!(dda_1080.contains(&"-vf".to_string()));
+        assert!(dda_1080.iter().any(|a| a.contains("scale=-2:1080")));
     }
 }
