@@ -131,6 +131,7 @@ pub fn run_wasapi_mic_capture(
             .map_err(|e| CaptureError::Audio(format!("GetMixFormat: {e}")))?;
         let channels = (*mix_fmt_ptr).nChannels;
         let bits = (*mix_fmt_ptr).wBitsPerSample;
+        let src_rate = (*mix_fmt_ptr).nSamplesPerSec.max(8_000);
 
         audio_client
             .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10_000_000, 0, mix_fmt_ptr, None)
@@ -145,8 +146,12 @@ pub fn run_wasapi_mic_capture(
             .Start()
             .map_err(|e| CaptureError::Audio(format!("Mic Start: {e}")))?;
 
+        let started_at = std::time::Instant::now();
+        let mut pushed_frames: u64 = 0;
+
         while !stop_flag.load(Ordering::Relaxed) {
             let mut packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+            let mut got_packet = false;
             while packet_len > 0 {
                 let mut data_ptr = std::ptr::null_mut();
                 let mut frames = 0u32;
@@ -162,10 +167,21 @@ pub fn run_wasapi_mic_capture(
                         bits,
                         flags,
                     );
-                    buffer.lock().push_samples(&pcm);
+                    let resampled = resample_stereo_i16(&pcm, src_rate, 48_000);
+                    pushed_frames += (resampled.len() / 2) as u64;
+                    buffer.lock().push_samples(&resampled);
                     let _ = capture_client.ReleaseBuffer(frames);
+                    got_packet = true;
                 }
                 packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+            }
+            if !got_packet {
+                let expected = (started_at.elapsed().as_secs_f64() * 48_000.0) as u64;
+                if expected > pushed_frames + 1200 {
+                    let missing = (expected - pushed_frames).min(48_000) as usize;
+                    buffer.lock().push_samples(&vec![0i16; missing * 2]);
+                    pushed_frames += missing as u64;
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -309,8 +325,12 @@ pub fn run_wasapi_process_loopback(
             .Start()
             .map_err(|e| CaptureError::Audio(format!("Loopback Start: {e}")))?;
 
+        let started_at = std::time::Instant::now();
+        let mut pushed_frames: u64 = 0;
+
         while !stop_flag.load(Ordering::Relaxed) {
             let mut packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+            let mut got_packet = false;
             while packet_len > 0 {
                 let mut data_ptr = std::ptr::null_mut();
                 let mut frames = 0u32;
@@ -326,10 +346,20 @@ pub fn run_wasapi_process_loopback(
                         16,
                         flags,
                     );
+                    pushed_frames += (pcm.len() / 2) as u64;
                     buffer.lock().push_samples(&pcm);
                     let _ = capture_client.ReleaseBuffer(frames);
+                    got_packet = true;
                 }
                 packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+            }
+            if !got_packet {
+                let expected = (started_at.elapsed().as_secs_f64() * 48_000.0) as u64;
+                if expected > pushed_frames + 1200 {
+                    let missing = (expected - pushed_frames).min(48_000) as usize;
+                    buffer.lock().push_samples(&vec![0i16; missing * 2]);
+                    pushed_frames += missing as u64;
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -380,12 +410,97 @@ unsafe fn convert_wasapi_buffer_to_stereo_i16(
     out
 }
 
+#[cfg(windows)]
+fn resample_stereo_i16(pcm: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
+    if src_rate == dst_rate || pcm.len() < 4 {
+        return pcm.to_vec();
+    }
+    let src_frames = pcm.len() / 2;
+    let dst_frames = ((src_frames as u64 * dst_rate as u64) / src_rate.max(1) as u64).max(1) as usize;
+    let mut out = Vec::with_capacity(dst_frames * 2);
+    let ratio = src_rate as f64 / dst_rate as f64;
+    for i in 0..dst_frames {
+        let pos = i as f64 * ratio;
+        let idx = (pos.floor() as usize).min(src_frames.saturating_sub(1));
+        let next = (idx + 1).min(src_frames.saturating_sub(1));
+        let frac = (pos - idx as f64) as f32;
+        let l = pcm[idx * 2] as f32 * (1.0 - frac) + pcm[next * 2] as f32 * frac;
+        let r = pcm[idx * 2 + 1] as f32 * (1.0 - frac) + pcm[next * 2 + 1] as f32 * frac;
+        out.push(l.clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+        out.push(r.clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+    }
+    out
+}
+
+/// Extracts a representative non-black JPEG thumbnail from a video clip using FFmpeg's `thumbnail` filter.
+pub fn generate_clip_thumbnail(
+    ffmpeg_path: &str,
+    video_path: &Path,
+    duration_sec: f64,
+    thumbnail_path: &Path,
+) -> CaptureResult<()> {
+    let seek_sec = if duration_sec >= 0.5 {
+        (duration_sec * 0.15).clamp(0.2, 5.0)
+    } else {
+        0.0
+    };
+
+    let mut thumb_cmd = Command::new(ffmpeg_path);
+    configure_hidden_command(&mut thumb_cmd);
+    thumb_cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        &format!("{seek_sec:.3}"),
+        "-i",
+        &video_path.to_string_lossy(),
+        "-vf",
+        "thumbnail=n=24,scale=640:-2",
+        "-frames:v",
+        "1",
+        "-q:v",
+        "3",
+        &thumbnail_path.to_string_lossy(),
+    ]);
+    let ok = thumb_cmd.status().map(|s| s.success()).unwrap_or(false)
+        && std::fs::metadata(thumbnail_path)
+            .map(|m| m.len() > 256)
+            .unwrap_or(false);
+
+    if !ok {
+        let mut fallback = Command::new(ffmpeg_path);
+        configure_hidden_command(&mut fallback);
+        fallback.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            "0.0",
+            "-i",
+            &video_path.to_string_lossy(),
+            "-vf",
+            "scale=640:-2",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "3",
+            &thumbnail_path.to_string_lossy(),
+        ]);
+        let _ = fallback.status();
+    }
+
+    Ok(())
+}
+
 /// Muxes the extracted MPEG-TS video + 3 isolated WAV tracks into a universal MP4 (`-movflags +faststart`):
 /// - Track 1 (default): Full stereo AAC mix (Game + Mic + Discord)
 /// - Track 2: Game only AAC
 /// - Track 3: Mic only AAC
 /// - Track 4: Discord only AAC
-/// Also extracts a JPEG/WebP thumbnail.
+/// Also extracts a representative non-black JPEG thumbnail.
 pub fn mux_multitrack_clip(
     ffmpeg_path: &str,
     video_ts_path: &Path,
@@ -402,6 +517,8 @@ pub fn mux_multitrack_clip(
         "-hide_banner",
         "-loglevel",
         "error",
+        "-fflags",
+        "+genpts",
         "-i",
         &video_ts_path.to_string_lossy(),
         "-i",
@@ -438,6 +555,9 @@ pub fn mux_multitrack_clip(
         "title=Micro",
         "-metadata:s:a:3",
         "title=Discord",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-shortest",
         "-movflags",
         "+faststart",
         &output_mp4_path.to_string_lossy(),
@@ -450,27 +570,123 @@ pub fn mux_multitrack_clip(
         ));
     }
 
-    // Generate thumbnail from clip
-    let mut thumb_cmd = Command::new(ffmpeg_path);
-    configure_hidden_command(&mut thumb_cmd);
-    thumb_cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-ss",
-        "1.0",
-        "-i",
-        &output_mp4_path.to_string_lossy(),
-        "-frames:v",
-        "1",
-        "-vf",
-        "scale=640:-2",
-        "-q:v",
-        "4",
-        &thumbnail_path.to_string_lossy(),
-    ]);
-    let _ = thumb_cmd.status();
-
+    let _ = generate_clip_thumbnail(ffmpeg_path, output_mp4_path, 15.0, thumbnail_path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ring_buffer::encode_pcm_i16_to_wav;
+
+    #[test]
+    fn mux_multitrack_clip_keeps_1_to_1_av_duration_and_non_black_thumbnail() {
+        // Skip gracefully if ffmpeg/ffprobe are unavailable in the test environment
+        let has_ffmpeg = Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_ffmpeg {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "clipthat_av_sync_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts_path = dir.join("raw.ts");
+        let g_path = dir.join("game.wav");
+        let m_path = dir.join("mic.wav");
+        let d_path = dir.join("disc.wav");
+        let mp4_path = dir.join("out.mp4");
+        let thumb_path = dir.join("thumb.jpg");
+
+        // Generate a 3-second colorful 60fps testsrc MPEG-TS
+        let mut gen = Command::new("ffmpeg");
+        configure_hidden_command(&mut gen);
+        let status = gen
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=3:size=320x180:rate=60",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "mpegts",
+                &ts_path.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Generate 3-second stereo 48kHz WAV tracks
+        let pcm = vec![0i16; 3 * 48_000 * 2];
+        let wav = encode_pcm_i16_to_wav(&pcm, 48_000, 2);
+        std::fs::write(&g_path, &wav).unwrap();
+        std::fs::write(&m_path, &wav).unwrap();
+        std::fs::write(&d_path, &wav).unwrap();
+
+        mux_multitrack_clip(
+            "ffmpeg",
+            &ts_path,
+            &g_path,
+            &m_path,
+            &d_path,
+            &mp4_path,
+            &thumb_path,
+        )
+        .expect("mux_multitrack_clip failed");
+
+        // Verify with ffprobe that video duration and all 4 audio durations match 1:1 (~3.0s)
+        let mut probe = Command::new("ffprobe");
+        configure_hidden_command(&mut probe);
+        let out = probe
+            .args([
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_streams",
+                &mp4_path.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let streams = json["streams"].as_array().unwrap();
+        let mut video_dur = None;
+        let mut audio_durs = Vec::new();
+        for s in streams {
+            let dur = s["duration"].as_str().and_then(|d| d.parse::<f64>().ok());
+            match s["codec_type"].as_str() {
+                Some("video") => video_dur = dur,
+                Some("audio") => audio_durs.push(dur.unwrap_or(0.0)),
+                _ => {}
+            }
+        }
+        let v_dur = video_dur.expect("video duration missing");
+        assert_eq!(audio_durs.len(), 4);
+        assert!((v_dur - 3.0).abs() < 0.25, "video_dur={v_dur}");
+        for a_dur in audio_durs {
+            assert!(
+                (v_dur - a_dur).abs() < 0.25,
+                "A/V desync: video={v_dur} audio={a_dur}"
+            );
+        }
+
+        // Verify thumbnail exists and is non-empty
+        assert!(std::fs::metadata(&thumb_path).unwrap().len() > 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

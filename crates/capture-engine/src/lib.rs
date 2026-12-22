@@ -17,4 +17,4 @@ pub use encoder::detect_best_encoder;
 pub use error::{CaptureError, CaptureResult};
 pub use manager::{CaptureManager, CapturedArtifact};
 pub use sounds::{play_feedback_sound, synthesize_wav, FeedbackSound};
-pub use wasapi::list_audio_devices;
+pub use wasapi::{generate_clip_thumbnail, list_audio_devices};

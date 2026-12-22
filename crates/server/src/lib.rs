@@ -58,7 +58,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Media CRUD & Streaming
         .route("/media/upload-init", post(routes::media::upload_init))
-        .route("/media/confirm", post(routes::media::confirm_upload))
+        .route(
+            "/media/confirm",
+            post(routes::media::confirm_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route("/media", get(routes::media::list_media))
         .route(
             "/media/:id",

@@ -74,7 +74,12 @@ mod win_hook {
     struct HookContext {
         bindings: Arc<Mutex<HotkeyBindings>>,
         tx: mpsc::UnboundedSender<HotkeyAction>,
+        last_short: Option<std::time::Instant>,
+        last_long: Option<std::time::Instant>,
+        last_shot: Option<std::time::Instant>,
     }
+
+    const DEBOUNCE_MS: u128 = 350;
 
     static HOOK_CTX: OnceLock<Mutex<Option<HookContext>>> = OnceLock::new();
 
@@ -87,14 +92,36 @@ mod win_hook {
             let kb = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
             let vk = kb.vkCode;
             if let Some(ctx_cell) = HOOK_CTX.get() {
-                if let Some(ref ctx) = *ctx_cell.lock() {
+                if let Some(ref mut ctx) = *ctx_cell.lock() {
                     let b = ctx.bindings.lock();
+                    let now = std::time::Instant::now();
                     if vk == b.short_clip_vk {
-                        let _ = ctx.tx.send(HotkeyAction::ShortClip);
+                        if ctx
+                            .last_short
+                            .map(|t| now.duration_since(t).as_millis() >= DEBOUNCE_MS)
+                            .unwrap_or(true)
+                        {
+                            ctx.last_short = Some(now);
+                            let _ = ctx.tx.send(HotkeyAction::ShortClip);
+                        }
                     } else if vk == b.long_clip_vk {
-                        let _ = ctx.tx.send(HotkeyAction::LongClip);
+                        if ctx
+                            .last_long
+                            .map(|t| now.duration_since(t).as_millis() >= DEBOUNCE_MS)
+                            .unwrap_or(true)
+                        {
+                            ctx.last_long = Some(now);
+                            let _ = ctx.tx.send(HotkeyAction::LongClip);
+                        }
                     } else if vk == b.screenshot_vk {
-                        let _ = ctx.tx.send(HotkeyAction::Screenshot);
+                        if ctx
+                            .last_shot
+                            .map(|t| now.duration_since(t).as_millis() >= DEBOUNCE_MS)
+                            .unwrap_or(true)
+                        {
+                            ctx.last_shot = Some(now);
+                            let _ = ctx.tx.send(HotkeyAction::Screenshot);
+                        }
                     }
                 }
             }
@@ -108,7 +135,13 @@ mod win_hook {
         stop_flag: Arc<AtomicBool>,
     ) {
         let cell = HOOK_CTX.get_or_init(|| Mutex::new(None));
-        *cell.lock() = Some(HookContext { bindings, tx });
+        *cell.lock() = Some(HookContext {
+            bindings,
+            tx,
+            last_short: None,
+            last_long: None,
+            last_shot: None,
+        });
 
         std::thread::spawn(move || unsafe {
             let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0)

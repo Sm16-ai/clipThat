@@ -1,3 +1,4 @@
+use image::imageops::FilterType;
 use image::{ImageFormat, RgbaImage};
 use parking_lot::Mutex;
 use shared::ScreenshotFormat;
@@ -15,12 +16,32 @@ pub struct CapturedFrame {
     pub bgra: Vec<u8>,
 }
 
-/// Saves a BGRA captured game frame directly to PNG or WebP (zero desktop fallback).
-pub fn save_screenshot_frame(
-    frame: &CapturedFrame,
-    output_path: &Path,
-    format: ScreenshotFormat,
-) -> CaptureResult<()> {
+/// Fast 16x16 grid check to detect completely black/empty WGC frames (e.g. initial or transition frames).
+pub fn is_frame_all_black(bgra: &[u8], width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
+        return true;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let steps_x = 16usize.min(w);
+    let steps_y = 16usize.min(h);
+    for sy in 0..steps_y {
+        let y = (sy * h) / steps_y;
+        for sx in 0..steps_x {
+            let x = (sx * w) / steps_x;
+            let idx = (y * w + x) * 4;
+            let b = bgra[idx];
+            let g = bgra[idx + 1];
+            let r = bgra[idx + 2];
+            if r > 4 || g > 4 || b > 4 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn bgra_to_rgba_image(frame: &CapturedFrame) -> CaptureResult<RgbaImage> {
     let mut rgba = Vec::with_capacity(frame.bgra.len());
     for px in frame.bgra.chunks_exact(4) {
         rgba.push(px[2]); // R
@@ -28,10 +49,17 @@ pub fn save_screenshot_frame(
         rgba.push(px[0]); // B
         rgba.push(255); // A opaque
     }
+    RgbaImage::from_raw(frame.width, frame.height, rgba)
+        .ok_or_else(|| CaptureError::Platform("Dimensions de frame invalides".to_string()))
+}
 
-    let img = RgbaImage::from_raw(frame.width, frame.height, rgba)
-        .ok_or_else(|| CaptureError::Platform("Dimensions de frame invalides".to_string()))?;
-
+/// Saves a BGRA captured game frame directly to PNG or WebP (zero desktop fallback).
+pub fn save_screenshot_frame(
+    frame: &CapturedFrame,
+    output_path: &Path,
+    format: ScreenshotFormat,
+) -> CaptureResult<()> {
+    let img = bgra_to_rgba_image(frame)?;
     let fmt = match format {
         ScreenshotFormat::Png => ImageFormat::Png,
         ScreenshotFormat::Webp => ImageFormat::WebP,
@@ -41,17 +69,39 @@ pub fn save_screenshot_frame(
     Ok(())
 }
 
+/// Generates a compact resized JPEG thumbnail (e.g. 640px wide, ~30-60 KB) for gallery cards,
+/// avoiding sending multi-megabyte full-resolution PNGs in `/api/media/confirm`.
+pub fn save_screenshot_thumbnail(
+    frame: &CapturedFrame,
+    output_path: &Path,
+    max_width: u32,
+) -> CaptureResult<()> {
+    let img = bgra_to_rgba_image(frame)?;
+    let target_w = frame.width.min(max_width.max(64));
+    let target_h = ((frame.height as u64 * target_w as u64) / frame.width.max(1) as u64)
+        .max(1) as u32;
+    let resized = if target_w < frame.width {
+        image::imageops::resize(&img, target_w, target_h, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = image::DynamicImage::ImageRgba8(resized).to_rgb8();
+    rgb.save_with_format(output_path, ImageFormat::Jpeg)
+        .map_err(|e| CaptureError::Platform(format!("Échec sauvegarde miniature capture: {e}")))?;
+    Ok(())
+}
+
 /// Starts a `Windows.Graphics.Capture` session strictly targeting the given game `HWND`.
 /// Never falls back to capturing the desktop/monitor.
 #[cfg(windows)]
 pub fn run_wgc_window_capture<F>(
     hwnd_raw: isize,
     stop_flag: Arc<AtomicBool>,
-    latest_frame: Arc<Mutex<Option<CapturedFrame>>>,
+    latest_frame: Arc<Mutex<Option<Arc<CapturedFrame>>>>,
     mut on_frame: F,
 ) -> CaptureResult<()>
 where
-    F: FnMut(&CapturedFrame) + Send + 'static,
+    F: FnMut(Arc<CapturedFrame>) + Send + 'static,
 {
     use windows::core::Interface;
     use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
@@ -187,13 +237,17 @@ where
                                         }
                                         d3d_context.Unmap(st_tex, 0);
 
-                                        let captured = CapturedFrame {
+                                        let non_black = !is_frame_all_black(&bgra, w, h);
+                                        let captured = Arc::new(CapturedFrame {
                                             width: w,
                                             height: h,
                                             bgra,
-                                        };
-                                        on_frame(&captured);
-                                        *latest_frame.lock() = Some(captured);
+                                        });
+                                        on_frame(captured.clone());
+                                        let mut slot = latest_frame.lock();
+                                        if non_black || slot.is_none() {
+                                            *slot = Some(captured);
+                                        }
                                     }
                                 }
                             }
@@ -217,11 +271,45 @@ where
 pub fn run_wgc_window_capture<F>(
     _hwnd_raw: isize,
     _stop_flag: Arc<AtomicBool>,
-    _latest_frame: Arc<Mutex<Option<CapturedFrame>>>,
+    _latest_frame: Arc<Mutex<Option<Arc<CapturedFrame>>>>,
     _on_frame: F,
 ) -> CaptureResult<()>
 where
-    F: FnMut(&CapturedFrame) + Send + 'static,
+    F: FnMut(Arc<CapturedFrame>) + Send + 'static,
 {
     Err(CaptureError::NoActiveGame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn black_frame_detection_and_thumbnail_generation() {
+        let black = vec![0u8; 64 * 64 * 4];
+        assert!(is_frame_all_black(&black, 64, 64));
+
+        let mut colored = vec![0u8; 1280 * 720 * 4];
+        for px in colored.chunks_exact_mut(4) {
+            px[0] = 180; // B
+            px[1] = 100; // G
+            px[2] = 40; // R
+            px[3] = 255;
+        }
+        assert!(!is_frame_all_black(&colored, 1280, 720));
+
+        let frame = CapturedFrame {
+            width: 1280,
+            height: 720,
+            bgra: colored,
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "clipthat_test_thumb_{}.jpg",
+            uuid::Uuid::new_v4()
+        ));
+        save_screenshot_thumbnail(&frame, &tmp, 640).expect("save JPEG thumb");
+        let meta = std::fs::metadata(&tmp).expect("thumb metadata");
+        assert!(meta.len() > 500 && meta.len() < 200_000);
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

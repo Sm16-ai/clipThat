@@ -123,6 +123,13 @@ export function SettingsPage({
     setCfg({ ...cfg, capture: { ...cfg.capture, game_aliases: next } });
   };
 
+  const recommendedBitrateKbps = (res: VideoResolution, fps: number): number => {
+    const highFps = fps > 60;
+    if (res === 'native' || res === 'p1440') return highFps ? 24000 : 18000;
+    if (res === 'p1080') return highFps ? 16000 : 12000;
+    return highFps ? 8000 : 6000;
+  };
+
   const inputDevices = audioDevices.filter((d) => d.kind === 'input');
   const outputDevices = audioDevices.filter((d) => d.kind === 'output');
 
@@ -243,18 +250,24 @@ export function SettingsPage({
                 <label className="block text-xs text-zinc-400 mb-1">Résolution</label>
                 <select
                   value={cfg.video.resolution}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextRes = e.target.value as VideoResolution;
+                    const rec = recommendedBitrateKbps(nextRes, cfg.video.fps);
                     setCfg({
                       ...cfg,
-                      video: { ...cfg.video, resolution: e.target.value as VideoResolution },
-                    })
-                  }
+                      video: {
+                        ...cfg.video,
+                        resolution: nextRes,
+                        bitrate_kbps: Math.max(cfg.video.bitrate_kbps, rec),
+                      },
+                    });
+                  }}
                   className="w-full bg-canvas border border-border rounded-md px-2 py-1.5 text-xs text-zinc-100"
                 >
                   <option value="p720">720p</option>
                   <option value="p1080">1080p</option>
                   <option value="p1440">1440p</option>
-                  <option value="native">Native</option>
+                  <option value="native">Source (Native)</option>
                 </select>
               </div>
 
@@ -262,12 +275,18 @@ export function SettingsPage({
                 <label className="block text-xs text-zinc-400 mb-1">FPS</label>
                 <select
                   value={cfg.video.fps}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextFps = Number(e.target.value);
+                    const rec = recommendedBitrateKbps(cfg.video.resolution, nextFps);
                     setCfg({
                       ...cfg,
-                      video: { ...cfg.video, fps: Number(e.target.value) },
-                    })
-                  }
+                      video: {
+                        ...cfg.video,
+                        fps: nextFps,
+                        bitrate_kbps: Math.max(cfg.video.bitrate_kbps, rec),
+                      },
+                    });
+                  }}
                   className="w-full bg-canvas border border-border rounded-md px-2 py-1.5 text-xs text-zinc-100 tabular-nums"
                 >
                   <option value={30}>30 FPS</option>

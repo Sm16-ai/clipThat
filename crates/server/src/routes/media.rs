@@ -25,7 +25,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::security::{sign_media_url, verify_media_sig};
 use crate::state::AppState;
 
-const SIGNED_URL_TTL_SECS: i64 = 900; // 15 minutes
+const SIGNED_URL_TTL_SECS: i64 = 21_600; // 6 hours
 
 pub fn build_signed_thumb_url(secret: &str, media_id: &str, user_id: &str) -> String {
     let (exp, sig) = sign_media_url(secret, media_id, "thumb", user_id, SIGNED_URL_TTL_SECS);
@@ -756,38 +756,46 @@ pub async fn get_thumbnail(
 }
 
 pub async fn serve_thumbnail_by_media_id(state: &AppState, media_id: &str) -> ApiResult<Response> {
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT thumbnail_rel_path FROM media_items WHERE id = ?")
+    let row: Option<(Option<String>, String)> =
+        sqlx::query_as("SELECT thumbnail_rel_path, media_type FROM media_items WHERE id = ?")
             .bind(media_id)
             .fetch_optional(&state.pool)
             .await?;
-    let Some((thumb_rel,)) = row else {
+    let Some((thumb_rel, media_type)) = row else {
         return Err(ApiError::NotFound("Média introuvable.".to_string()));
     };
 
     if let Some(rel) = thumb_rel {
         let path = state.config.thumbnails_dir().join(&rel);
         if let Ok(bytes) = tokio::fs::read(&path).await {
-            let ct = if rel.ends_with(".jpg") || rel.ends_with(".jpeg") {
-                "image/jpeg"
-            } else if rel.ends_with(".png") {
-                "image/png"
-            } else {
-                "image/webp"
-            };
-            return Ok((
-                StatusCode::OK,
-                [
-                    (CONTENT_TYPE, HeaderValue::from_static(ct)),
-                    (
-                        CACHE_CONTROL,
-                        HeaderValue::from_static("private, max-age=3600"),
-                    ),
-                ],
-                Body::from(bytes),
-            )
-                .into_response());
+            if !bytes.is_empty() {
+                let ct = if rel.ends_with(".jpg") || rel.ends_with(".jpeg") {
+                    "image/jpeg"
+                } else if rel.ends_with(".png") {
+                    "image/png"
+                } else {
+                    "image/webp"
+                };
+                return Ok((
+                    StatusCode::OK,
+                    [
+                        (CONTENT_TYPE, HeaderValue::from_static(ct)),
+                        (
+                            CACHE_CONTROL,
+                            HeaderValue::from_static("private, max-age=3600"),
+                        ),
+                    ],
+                    Body::from(bytes),
+                )
+                    .into_response());
+            }
         }
+    }
+
+    // Fallback for screenshots: stream the image directly from Google Drive if cached thumbnail is absent
+    if media_type == "screenshot" {
+        let empty_headers = HeaderMap::new();
+        return stream_drive_by_media_id(state, media_id, &empty_headers, None).await;
     }
 
     Err(ApiError::NotFound("Miniature introuvable.".to_string()))

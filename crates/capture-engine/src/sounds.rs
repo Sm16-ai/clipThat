@@ -1,4 +1,5 @@
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 use crate::ring_buffer::encode_pcm_i16_to_wav;
 
@@ -11,6 +12,21 @@ pub enum FeedbackSound {
 }
 
 const SAMPLE_RATE: u32 = 44_100;
+
+static WAV_SHORT: OnceLock<Vec<u8>> = OnceLock::new();
+static WAV_LONG: OnceLock<Vec<u8>> = OnceLock::new();
+static WAV_SHOT: OnceLock<Vec<u8>> = OnceLock::new();
+static WAV_ERR: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// Returns a cached in-memory WAV buffer for zero-latency hotkey playback.
+pub fn cached_wav(kind: FeedbackSound) -> &'static [u8] {
+    match kind {
+        FeedbackSound::ShortClip => WAV_SHORT.get_or_init(|| synthesize_wav(kind)),
+        FeedbackSound::LongClip => WAV_LONG.get_or_init(|| synthesize_wav(kind)),
+        FeedbackSound::Screenshot => WAV_SHOT.get_or_init(|| synthesize_wav(kind)),
+        FeedbackSound::Error => WAV_ERR.get_or_init(|| synthesize_wav(kind)),
+    }
+}
 
 /// Synthesizes a clean, discrete in-memory WAV for each of the 4 feedback cues (zero visual overlay).
 pub fn synthesize_wav(kind: FeedbackSound) -> Vec<u8> {
@@ -70,7 +86,7 @@ pub fn play_feedback_sound(kind: FeedbackSound, enabled: bool, volume: f32) {
     if !enabled || volume <= 0.001 {
         return;
     }
-    let wav = synthesize_wav(kind);
+    let wav = cached_wav(kind);
     let vol = volume.clamp(0.0, 1.0);
 
     #[cfg(windows)]

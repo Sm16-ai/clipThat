@@ -65,6 +65,16 @@ impl VideoRingBuffer {
 
     /// Extracts the last `duration_secs` starting from the earliest keyframe covering that window.
     pub fn extract_last_seconds(&self, duration_secs: u32) -> CaptureResult<Vec<u8>> {
+        let (bytes, _) = self.extract_last_seconds_with_duration(duration_secs)?;
+        Ok(bytes)
+    }
+
+    /// Extracts the last `duration_secs` starting from the earliest keyframe covering that window,
+    /// returning `(bytes, actual_duration_ms)` so audio can be aligned 1:1 with the extracted video.
+    pub fn extract_last_seconds_with_duration(
+        &self,
+        duration_secs: u32,
+    ) -> CaptureResult<(Vec<u8>, u64)> {
         if self.chunks.is_empty() {
             return Err(CaptureError::EmptyBuffer);
         }
@@ -92,13 +102,44 @@ impl VideoRingBuffer {
             }
         }
 
-        let total_len: usize = self.chunks.iter().skip(kf_idx).map(|c| c.bytes.len()).sum();
+        let mut total_len = 0usize;
+        let mut actual_ms = 0u64;
+        for chunk in self.chunks.iter().skip(kf_idx) {
+            total_len += chunk.bytes.len();
+            actual_ms += chunk.duration_ms as u64;
+        }
         let mut out = Vec::with_capacity(total_len);
         for chunk in self.chunks.iter().skip(kf_idx) {
             out.extend_from_slice(&chunk.bytes);
         }
-        Ok(out)
+        Ok((out, actual_ms.max(250)))
     }
+}
+
+/// Checks whether a 188-byte-aligned MPEG-TS slice contains a PAT (PID 0x0000) or Random Access
+/// Indicator (keyframe boundary), enabling clean IDR-aligned ring buffer extraction.
+pub fn ts_chunk_contains_keyframe(ts_bytes: &[u8]) -> bool {
+    const TS_PACKET_SIZE: usize = 188;
+    let mut i = 0;
+    while i + TS_PACKET_SIZE <= ts_bytes.len() {
+        if ts_bytes[i] != 0x47 {
+            i += 1;
+            continue;
+        }
+        let pid = (((ts_bytes[i + 1] & 0x1F) as u16) << 8) | (ts_bytes[i + 2] as u16);
+        if pid == 0x0000 {
+            return true;
+        }
+        let afc = (ts_bytes[i + 3] >> 4) & 0x03;
+        if (afc == 2 || afc == 3) && ts_bytes[i + 4] > 0 {
+            let flags = ts_bytes[i + 5];
+            if (flags & 0x40) != 0 {
+                return true;
+            }
+        }
+        i += TS_PACKET_SIZE;
+    }
+    false
 }
 
 /// Circular RAM PCM buffer for a single stereo 48kHz 16-bit audio track (game, mic, or Discord).
@@ -144,10 +185,10 @@ impl AudioTrackRingBuffer {
         }
     }
 
-    /// Extracts the last `duration_secs` of PCM samples (or silence-padded if shorter).
-    pub fn extract_last_seconds(&self, duration_secs: u32) -> Vec<i16> {
-        let wanted =
-            (duration_secs.max(1) as usize) * (self.sample_rate as usize) * (self.channels as usize);
+    /// Extracts the last `duration_ms` milliseconds of PCM samples (silence-padded on the left if shorter).
+    pub fn extract_last_ms(&self, duration_ms: u64) -> Vec<i16> {
+        let frames = ((duration_ms.max(100) as u128 * self.sample_rate as u128) / 1000) as usize;
+        let wanted = frames * (self.channels as usize);
         if self.samples.len() >= wanted {
             let skip = self.samples.len() - wanted;
             self.samples.iter().skip(skip).copied().collect()
@@ -156,6 +197,17 @@ impl AudioTrackRingBuffer {
             out.extend(self.samples.iter().copied());
             out
         }
+    }
+
+    /// Extracts the last `duration_secs` of PCM samples (or silence-padded if shorter).
+    pub fn extract_last_seconds(&self, duration_secs: u32) -> Vec<i16> {
+        self.extract_last_ms((duration_secs.max(1) as u64) * 1000)
+    }
+
+    /// Encodes extracted PCM samples for `duration_ms` into a standard RIFF/WAVE byte buffer.
+    pub fn extract_wav_bytes_ms(&self, duration_ms: u64) -> Vec<u8> {
+        let pcm = self.extract_last_ms(duration_ms);
+        encode_pcm_i16_to_wav(&pcm, self.sample_rate, self.channels)
     }
 
     /// Encodes extracted PCM samples into a standard RIFF/WAVE byte buffer.
@@ -238,5 +290,34 @@ mod tests {
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(wav.len(), 44 + 2 * 48_000 * 2 * 2);
+
+        let wav_half = arb.extract_wav_bytes_ms(500);
+        assert_eq!(wav_half.len(), 44 + 24_000 * 2 * 2);
+    }
+
+    #[test]
+    fn ts_keyframe_detection_identifies_pat_and_rai() {
+        let mut non_kf = vec![0u8; 188];
+        non_kf[0] = 0x47;
+        non_kf[1] = 0x01; // PID 0x0100
+        non_kf[2] = 0x00;
+        non_kf[3] = 0x10; // payload only
+        assert!(!ts_chunk_contains_keyframe(&non_kf));
+
+        let mut pat = vec![0u8; 188];
+        pat[0] = 0x47;
+        pat[1] = 0x40; // PID 0x0000 (PAT)
+        pat[2] = 0x00;
+        pat[3] = 0x10;
+        assert!(ts_chunk_contains_keyframe(&pat));
+
+        let mut rai = vec![0u8; 188];
+        rai[0] = 0x47;
+        rai[1] = 0x01;
+        rai[2] = 0x00;
+        rai[3] = 0x30; // adaptation + payload
+        rai[4] = 0x07; // adaptation field length
+        rai[5] = 0x40; // random access indicator
+        assert!(ts_chunk_contains_keyframe(&rai));
     }
 }

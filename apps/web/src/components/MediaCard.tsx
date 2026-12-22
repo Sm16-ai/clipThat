@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Camera,
   Cloud,
@@ -49,6 +49,10 @@ export function MediaCard({
   const thumbSrc = resolveMediaUrl(item.thumbnail_url);
   const totalReactions = item.reactions.reduce((acc, r) => acc + r.count, 0);
 
+  useEffect(() => {
+    setThumbFailed(false);
+  }, [thumbSrc]);
+
   const toggleAlbum = async (albumId: string) => {
     const exists = item.album_ids.includes(albumId);
     const next = exists
@@ -74,12 +78,13 @@ export function MediaCard({
             className="w-full h-full object-cover"
           />
         ) : (
-          <div className="w-full h-full flex items-center justify-center text-zinc-600">
+          <div className="w-full h-full bg-chrome flex flex-col items-center justify-center gap-1.5 text-zinc-400">
             {item.media_type === 'clip' ? (
               <Play className="w-7 h-7" />
             ) : (
               <Camera className="w-7 h-7" />
             )}
+            <span className="text-[10px] text-zinc-500">Aperçu indisponible</span>
           </div>
         )}
 
