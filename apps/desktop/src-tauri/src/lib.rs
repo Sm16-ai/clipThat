@@ -49,15 +49,20 @@ pub fn run() {
                 }
             }
 
+            let rt_handle =
+                tauri::async_runtime::block_on(async { tokio::runtime::Handle::current() });
             let local_media_port = tauri::async_runtime::block_on(start_local_editor_media_server())
                 .unwrap_or(0);
 
-            let (capture_mgr, mut artifact_rx) =
-                CaptureManager::start(initial_config, ffmpeg_path.clone());
-            let upload_queue = UploadQueue::new(config_arc.clone());
+            let (capture_mgr, mut artifact_rx) = CaptureManager::start(
+                initial_config,
+                ffmpeg_path.clone(),
+                rt_handle.clone(),
+            );
+            let upload_queue = UploadQueue::new(config_arc.clone(), rt_handle.clone());
 
             let q_clone = upload_queue.clone();
-            tauri::async_runtime::spawn(async move {
+            rt_handle.spawn(async move {
                 while let Some(artifact) = artifact_rx.recv().await {
                     q_clone.enqueue_artifact(artifact);
                 }

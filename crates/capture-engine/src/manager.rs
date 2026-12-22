@@ -56,6 +56,7 @@ impl CaptureManager {
     pub fn start(
         initial_config: LocalConfig,
         ffmpeg_path: String,
+        runtime_handle: tokio::runtime::Handle,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<CapturedArtifact>) {
         let max_secs = initial_config
             .capture
@@ -94,11 +95,12 @@ impl CaptureManager {
         let mut hk_rx = start_global_hotkeys(bindings, mgr.stop_all.clone());
         let mgr_hk = mgr.clone();
         let tx_hk = artifact_tx.clone();
-        tokio::spawn(async move {
+        let hk_handle = runtime_handle.clone();
+        runtime_handle.spawn(async move {
             while let Some(action) = hk_rx.recv().await {
                 let m = mgr_hk.clone();
                 let tx = tx_hk.clone();
-                tokio::task::spawn_blocking(move || {
+                hk_handle.spawn_blocking(move || {
                     m.handle_hotkey(action, &tx);
                 });
             }

@@ -54,7 +54,10 @@ pub struct UploadQueue {
 }
 
 impl UploadQueue {
-    pub fn new(config: Arc<Mutex<LocalConfig>>) -> Arc<Self> {
+    pub fn new(
+        config: Arc<Mutex<LocalConfig>>,
+        runtime_handle: tokio::runtime::Handle,
+    ) -> Arc<Self> {
         let mut initial = VecDeque::new();
         if let Ok(text) = std::fs::read_to_string(queue_file_path()) {
             if let Ok(saved) = serde_json::from_str::<Vec<PendingUploadItem>>(&text) {
@@ -79,7 +82,7 @@ impl UploadQueue {
         });
 
         let q_worker = q.clone();
-        tokio::spawn(async move {
+        runtime_handle.spawn(async move {
             q_worker.worker_loop().await;
         });
 
