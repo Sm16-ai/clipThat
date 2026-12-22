@@ -13,6 +13,7 @@ import { KeywordsManager } from './components/KeywordsManager';
 import { LibrarySidebar, type SidebarView } from './components/LibrarySidebar';
 import { LoginScreen } from './components/LoginScreen';
 import { MediaGrid, type GridFilters } from './components/MediaGrid';
+import { MediaModal } from './components/MediaModal';
 import { SettingsPage } from './components/SettingsPage';
 import { TopBar } from './components/TopBar';
 
@@ -48,6 +49,10 @@ export default function App() {
   const [loadingItems, setLoadingItems] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [openModal, setOpenModal] = useState<{
+    mediaId: string;
+    initialTab: 'details' | 'editor';
+  } | null>(null);
 
   const showNotice = useCallback((msg: string) => {
     setToast(msg);
@@ -360,8 +365,11 @@ export default function App() {
             myAlbums={bootstrap.my_albums}
             filters={filters}
             onChangeFilters={setFilters}
-            onOpenItem={(item) => {
-              showNotice(`Ouverture de « ${item.title} » (Modale activée en Phase 6)`);
+            onOpenItem={(item, openEditor) => {
+              setOpenModal({
+                mediaId: item.id,
+                initialTab: openEditor ? 'editor' : 'details',
+              });
             }}
             onRename={handleRename}
             onToggleFavorite={handleToggleFavorite}
@@ -425,6 +433,46 @@ export default function App() {
           {toast}
         </div>
       )}
+
+      {/* Full-Frame Medal-Style Media Modal & Visual Editor */}
+      {openModal &&
+        (() => {
+          const idx = items.findIndex((i) => i.id === openModal.mediaId);
+          const activeItem = idx >= 0 ? items[idx] : null;
+          if (!activeItem) return null;
+          return (
+            <MediaModal
+              item={activeItem}
+              user={bootstrap.user}
+              isOwner={!isOther}
+              isDesktop={isDesktop}
+              initialTab={openModal.initialTab}
+              hasPrev={idx > 0}
+              hasNext={idx < items.length - 1}
+              keywords={bootstrap.my_keywords}
+              myAlbums={bootstrap.my_albums}
+              onClose={() => setOpenModal(null)}
+              onPrev={() => {
+                if (idx > 0) {
+                  setOpenModal({ mediaId: items[idx - 1].id, initialTab: 'details' });
+                }
+              }}
+              onNext={() => {
+                if (idx < items.length - 1) {
+                  setOpenModal({ mediaId: items[idx + 1].id, initialTab: 'details' });
+                }
+              }}
+              onItemUpdated={(updated) => {
+                setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+              }}
+              onItemDeleted={(deletedId) => {
+                setItems((prev) => prev.filter((it) => it.id !== deletedId));
+                loadBootstrap().catch(() => {});
+                showNotice('Média supprimé.');
+              }}
+            />
+          );
+        })()}
     </div>
   );
 }
