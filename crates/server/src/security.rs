@@ -165,7 +165,7 @@ impl LoginRateLimiter {
         }
     }
 
-    pub fn check_and_record(&self, key: &str) -> Result<(), ApiError> {
+    pub fn check(&self, key: &str) -> Result<(), ApiError> {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let queue = map.entry(key.to_string()).or_default();
@@ -181,7 +181,31 @@ impl LoginRateLimiter {
                 "Trop de tentatives de connexion. Réessayez dans une minute.".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    pub fn record_failure(&self, key: &str) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let queue = map.entry(key.to_string()).or_default();
+        while let Some(&front) = queue.front() {
+            if now.duration_since(front) > self.window {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
         queue.push_back(now);
+    }
+
+    pub fn reset(&self, key: &str) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(key);
+    }
+
+    pub fn check_and_record(&self, key: &str) -> Result<(), ApiError> {
+        self.check(key)?;
+        self.record_failure(key);
         Ok(())
     }
 }

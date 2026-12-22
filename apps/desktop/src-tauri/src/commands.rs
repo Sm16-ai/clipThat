@@ -1,6 +1,7 @@
 use capture_engine::{
-    demux_audio_tracks, generate_filmstrip, list_audio_devices as engine_list_audio,
-    play_feedback_sound, probe_media, run_edit_job, CaptureManager, FeedbackSound,
+    demux_audio_tracks, generate_clip_thumbnail, generate_filmstrip,
+    list_audio_devices as engine_list_audio, play_feedback_sound, probe_media, run_edit_job,
+    CaptureManager, FeedbackSound,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -9,6 +10,7 @@ use shared::{
     UploadQueueStatus,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
@@ -23,6 +25,7 @@ use crate::upload_queue::{PendingUploadItem, UploadQueue};
 pub struct DesktopState {
     pub config: Arc<Mutex<LocalConfig>>,
     pub app_title: Arc<Mutex<String>>,
+    pub allow_exit: Arc<AtomicBool>,
     pub capture: Arc<CaptureManager>,
     pub upload_queue: Arc<UploadQueue>,
     pub ffmpeg_path: String,
@@ -32,18 +35,24 @@ pub struct DesktopState {
 }
 
 #[tauri::command]
-pub fn save_session_token(token: String) -> Result<(), String> {
-    credentials::save_session_token(&token)
+pub async fn save_session_token(token: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || credentials::save_session_token(&token))
+        .await
+        .map_err(|e| format!("Keyring task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_session_token() -> Result<Option<String>, String> {
-    credentials::get_session_token()
+pub async fn get_session_token() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(credentials::get_session_token)
+        .await
+        .map_err(|e| format!("Keyring task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn clear_session_token() -> Result<(), String> {
-    credentials::clear_session_token()
+pub async fn clear_session_token() -> Result<(), String> {
+    tokio::task::spawn_blocking(credentials::clear_session_token)
+        .await
+        .map_err(|e| format!("Keyring task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -63,11 +72,14 @@ pub fn get_local_config(state: State<'_, DesktopState>) -> LocalConfig {
 }
 
 #[tauri::command]
-pub fn save_local_config(
+pub async fn save_local_config(
     state: State<'_, DesktopState>,
     config: LocalConfig,
 ) -> Result<(), String> {
-    persist_config(&config)?;
+    let cfg_disk = config.clone();
+    tokio::task::spawn_blocking(move || persist_config(&cfg_disk))
+        .await
+        .map_err(|e| format!("Config save task failed: {e}"))??;
     *state.config.lock() = config.clone();
     state.capture.update_config(config);
     Ok(())
@@ -125,9 +137,18 @@ pub fn window_toggle_maximize(app: AppHandle) -> Result<(), String> {
 
 /// Destroys WebView2 completely so the app consumes minimal RAM in the System Tray while gaming.
 #[tauri::command]
-pub fn window_close_to_tray(app: AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.destroy();
+pub fn window_close_to_tray(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    if state.config.lock().system.minimize_to_tray_on_close {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.destroy();
+        }
+    } else {
+        state.allow_exit.store(true, Ordering::SeqCst);
+        state.capture.shutdown();
+        app.exit(0);
     }
     Ok(())
 }
@@ -268,34 +289,16 @@ pub async fn save_edited_clip_to_drive(
         })
         .map_err(|e| e.to_string())?;
 
-        // Generate fresh thumbnail for edited clip
-        let mut cmd = std::process::Command::new(&ffmpeg);
-        capture_engine::encoder::configure_hidden_command(&mut cmd);
-        cmd.args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            "0.5",
-            "-i",
-            &out_path.to_string_lossy(),
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=640:-2",
-            "-q:v",
-            "4",
-            &thumb_path.to_string_lossy(),
-        ]);
-        let _ = cmd.status();
-
         let probed = probe_media(&ffprobe, &out_path).unwrap_or((
             (spec.trim_end_sec - spec.trim_start_sec).max(1.0),
             1920,
             1080,
             in_audio,
         ));
+
+        // Generate fresh representative non-black thumbnail for edited clip
+        let _ = generate_clip_thumbnail(&ffmpeg, &out_path, probed.0, &thumb_path);
+
         Ok::<_, String>(probed)
     })
     .await

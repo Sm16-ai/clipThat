@@ -33,7 +33,24 @@ export function resolveMediaUrl(path: string): string {
   return `${base}${path}`;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+export function formatError(err: unknown, fallback = 'Une erreur est survenue'): string {
+  if (err instanceof Error) {
+    if (err.name === 'AbortError') {
+      return "Délai d'attente dépassé : serveur injoignable";
+    }
+    return err.message || fallback;
+  }
+  if (typeof err === 'string' && err.trim().length > 0) {
+    return err;
+  }
+  return fallback;
+}
+
+async function request<T>(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs = 20_000,
+): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -42,11 +59,29 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${desktopToken}`);
   }
 
-  const res = await fetch(`${getApiBaseUrl()}${path}`, {
-    ...init,
-    headers,
-    credentials: isTauri() ? 'omit' : 'include',
-  });
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(`${getApiBaseUrl()}${path}`, {
+      ...init,
+      headers,
+      credentials: isTauri() ? 'omit' : 'include',
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error("Délai d'attente dépassé : serveur injoignable");
+    }
+    throw new Error(
+      err instanceof Error && err.message
+        ? `Serveur injoignable (${err.message})`
+        : 'Impossible de joindre le serveur',
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
 
   if (!res.ok) {
     let msg = `Erreur HTTP ${res.status}`;
@@ -64,19 +99,28 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   async login(username: string, password: string): Promise<LoginResponse> {
-    const resp = await request<LoginResponse>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        username,
-        password,
-        client_type: isTauri() ? 'desktop' : 'web',
-      }),
-    });
-    if (isTauri() && resp.token) {
-      desktopToken = resp.token;
-      await desktop.saveSessionToken(resp.token);
+    try {
+      const resp = await request<LoginResponse>(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            username,
+            password,
+            client_type: isTauri() ? 'desktop' : 'web',
+          }),
+        },
+        12_000,
+      );
+      if (isTauri() && resp.token) {
+        desktopToken = resp.token;
+        await desktop.saveSessionToken(resp.token);
+      }
+      return resp;
+    } catch (err) {
+      desktopToken = null;
+      throw err;
     }
-    return resp;
   },
 
   async logout(): Promise<void> {

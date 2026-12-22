@@ -8,6 +8,7 @@ mod upload_queue;
 
 use capture_engine::CaptureManager;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::Manager;
 use tracing_subscriber::EnvFilter;
@@ -29,23 +30,29 @@ pub fn run() {
     let initial_config = load_local_config();
     let config_arc = Arc::new(Mutex::new(initial_config.clone()));
     let app_title_arc = Arc::new(Mutex::new("Sm16 Clip That".to_string()));
+    let allow_exit = Arc::new(AtomicBool::new(false));
     let ffmpeg_path = resolve_binary("ffmpeg");
     let ffprobe_path = resolve_binary("ffprobe");
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let allow_exit_setup = allow_exit.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(move |app| {
             let cfg_for_tray = config_arc.clone();
             let title_for_tray = app_title_arc.clone();
-            setup_system_tray(app, title_for_tray, cfg_for_tray)?;
+            setup_system_tray(app, title_for_tray, cfg_for_tray, allow_exit_setup.clone())?;
 
             if let Some(main_win) = app.get_webview_window("main") {
                 if start_minimized {
                     // Started with Windows: destroy WebView2 immediately and stay silent in Tray
                     let _ = main_win.destroy();
                 } else {
-                    attach_zero_webview_close_handler(&main_win, config_arc.clone());
+                    attach_zero_webview_close_handler(
+                        &main_win,
+                        config_arc.clone(),
+                        allow_exit_setup.clone(),
+                    );
                 }
             }
 
@@ -76,6 +83,7 @@ pub fn run() {
             app.manage(DesktopState {
                 config: config_arc,
                 app_title: app_title_arc,
+                allow_exit: allow_exit_setup,
                 capture: capture_mgr,
                 upload_queue,
                 ffmpeg_path,
@@ -105,6 +113,15 @@ pub fn run() {
             commands::export_discord_clip,
             commands::cleanup_editor_temp,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ClipThat desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building ClipThat desktop application");
+
+    let allow_exit_run = allow_exit.clone();
+    app.run(move |_app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if !allow_exit_run.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
+    });
 }

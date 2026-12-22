@@ -163,16 +163,28 @@ export default function App() {
   }, [refreshMedia]);
 
   const handleLogin = async (username: string, password: string, serverUrl: string) => {
-    if (isDesktop && serverUrl) {
-      setDesktopConnection(serverUrl, null);
-      if (localConfig && localConfig.server_url !== serverUrl) {
-        const updated = { ...localConfig, server_url: serverUrl };
-        await desktop.saveLocalConfig(updated);
-        setLocalConfig(updated);
+    const cleanUrl = serverUrl.trim();
+    if (isDesktop && cleanUrl) {
+      setDesktopConnection(cleanUrl, null);
+      if (localConfig && localConfig.server_url !== cleanUrl) {
+        const updated = { ...localConfig, server_url: cleanUrl };
+        try {
+          await desktop.saveLocalConfig(updated);
+          setLocalConfig(updated);
+        } catch {
+          // Do not block login attempt if persisting local config fails
+        }
       }
     }
-    await api.login(username, password);
-    await loadBootstrap();
+    try {
+      await api.login(username, password);
+      await loadBootstrap();
+    } catch (err) {
+      if (isDesktop) {
+        setDesktopConnection(cleanUrl || localConfig?.server_url || 'http://127.0.0.1:8080', null);
+      }
+      throw err;
+    }
   };
 
   const handleLogout = async () => {

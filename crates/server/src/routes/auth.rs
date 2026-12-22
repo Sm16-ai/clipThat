@@ -48,7 +48,7 @@ pub async fn login(
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let client_ip = extract_client_ip(&headers);
-    state.login_limiter.check_and_record(&client_ip)?;
+    state.login_limiter.check(&client_ip)?;
 
     let username_clean = req.username.trim();
     if username_clean.is_empty() || req.password.is_empty() {
@@ -66,16 +66,20 @@ pub async fn login(
     .await?;
 
     let Some((id, username, display_name, password_hash, accent_theme)) = row else {
+        state.login_limiter.record_failure(&client_ip);
         return Err(ApiError::Unauthorized(
             "Identifiants invalides".to_string(),
         ));
     };
 
     if !verify_password(&req.password, &password_hash) {
+        state.login_limiter.record_failure(&client_ip);
         return Err(ApiError::Unauthorized(
             "Identifiants invalides".to_string(),
         ));
     }
+
+    state.login_limiter.reset(&client_ip);
 
     let raw_token = generate_random_token(32);
     let token_hash = hash_token(&raw_token);
