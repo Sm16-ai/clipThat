@@ -1,9 +1,430 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Camera, Film, Settings, Users, X } from 'lucide-react';
+import { api, setDesktopConnection } from './lib/api';
+import { desktop, isTauri } from './lib/platform';
+import type {
+  AppBootstrapResponse,
+  CaptureStatus,
+  LocalConfig,
+  MediaItem,
+} from './types/api';
+import { IconRail, type MainSection } from './components/IconRail';
+import { KeywordsManager } from './components/KeywordsManager';
+import { LibrarySidebar, type SidebarView } from './components/LibrarySidebar';
+import { LoginScreen } from './components/LoginScreen';
+import { MediaGrid, type GridFilters } from './components/MediaGrid';
+import { SettingsPage } from './components/SettingsPage';
+import { TopBar } from './components/TopBar';
+
+interface NavSnapshot {
+  section: MainSection;
+  view: SidebarView;
+}
+
+const DEFAULT_FILTERS: GridFilters = {
+  game: '',
+  keyword: '',
+  albumId: '',
+  search: '',
+  sort: 'newest',
+};
+
 export default function App() {
-  return (
-    <div className="min-h-screen bg-canvas text-zinc-100 flex items-center justify-center">
-      <div className="bg-surface border border-border rounded-lg px-6 py-4 text-sm text-zinc-300">
-        Sm16 Clip That — Frontend initialisé
+  const isDesktop = isTauri();
+  const [initializing, setInitializing] = useState(true);
+  const [bootstrap, setBootstrap] = useState<AppBootstrapResponse | null>(null);
+  const [localConfig, setLocalConfig] = useState<LocalConfig | null>(null);
+  const [captureStatus, setCaptureStatus] = useState<CaptureStatus | null>(null);
+
+  // Navigation & history
+  const [history, setHistory] = useState<NavSnapshot[]>([
+    { section: 'my-library', view: { kind: 'clips' } },
+  ]);
+  const [historyIdx, setHistoryIdx] = useState(0);
+  const currentNav = history[historyIdx];
+
+  const [filters, setFilters] = useState<GridFilters>(DEFAULT_FILTERS);
+  const [items, setItems] = useState<MediaItem[]>([]);
+  const [loadingItems, setLoadingItems] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showNotice = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+  }, []);
+
+  const navigate = useCallback(
+    (section: MainSection, view: SidebarView) => {
+      setHistory((prev) => {
+        const sliced = prev.slice(0, historyIdx + 1);
+        return [...sliced, { section, view }];
+      });
+      setHistoryIdx((idx) => idx + 1);
+      setMobileMenuOpen(false);
+    },
+    [historyIdx],
+  );
+
+  const loadBootstrap = useCallback(async () => {
+    const data = await api.bootstrap();
+    setBootstrap(data);
+    document.documentElement.setAttribute('data-theme', data.user.accent_theme);
+    document.title = data.user.app_title;
+    if (isDesktop) {
+      await desktop.setProfileBranding(data.user.app_title);
+    }
+    return data;
+  }, [isDesktop]);
+
+  // Initial session & Desktop config restore
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        if (isDesktop) {
+          const [cfg, token] = await Promise.all([
+            desktop.getLocalConfig(),
+            desktop.getSessionToken(),
+          ]);
+          if (active && cfg) setLocalConfig(cfg);
+          setDesktopConnection(cfg?.server_url ?? 'http://127.0.0.1:8080', token);
+          if (!token) {
+            setInitializing(false);
+            return;
+          }
+        }
+        await loadBootstrap();
+      } catch {
+        if (active) setBootstrap(null);
+      } finally {
+        if (active) setInitializing(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isDesktop, loadBootstrap]);
+
+  // Poll Desktop capture status every 2s
+  useEffect(() => {
+    if (!isDesktop || !bootstrap) return;
+    const tick = () => {
+      desktop.getCaptureStatus().then(setCaptureStatus).catch(() => {});
+    };
+    tick();
+    const id = window.setInterval(tick, 2000);
+    return () => window.clearInterval(id);
+  }, [isDesktop, bootstrap]);
+
+  // Fetch media list whenever section/view/filters change
+  const refreshMedia = useCallback(async () => {
+    if (!bootstrap || currentNav.section === 'settings') return;
+    if (currentNav.view.kind === 'keywords') return;
+
+    setLoadingItems(true);
+    try {
+      const owner = currentNav.section === 'other-library' ? 'other' : 'me';
+      const mediaType =
+        currentNav.view.kind === 'clips'
+          ? 'clip'
+          : currentNav.view.kind === 'screenshots'
+            ? 'screenshot'
+            : undefined;
+      const favoritesOnly = currentNav.view.kind === 'favorites';
+      const albumId =
+        currentNav.view.kind === 'album'
+          ? currentNav.view.albumId
+          : filters.albumId || undefined;
+
+      const res = await api.listMedia({
+        owner,
+        media_type: mediaType,
+        game: filters.game || undefined,
+        keyword: filters.keyword || undefined,
+        album_id: albumId,
+        favorites_only: favoritesOnly || undefined,
+        search: filters.search || undefined,
+        sort: filters.sort,
+      });
+      setItems(res.items);
+    } finally {
+      setLoadingItems(false);
+    }
+  }, [bootstrap, currentNav, filters]);
+
+  useEffect(() => {
+    refreshMedia();
+  }, [refreshMedia]);
+
+  const handleLogin = async (username: string, password: string, serverUrl: string) => {
+    if (isDesktop && serverUrl) {
+      setDesktopConnection(serverUrl, null);
+      if (localConfig && localConfig.server_url !== serverUrl) {
+        const updated = { ...localConfig, server_url: serverUrl };
+        await desktop.saveLocalConfig(updated);
+        setLocalConfig(updated);
+      }
+    }
+    await api.login(username, password);
+    await loadBootstrap();
+  };
+
+  const handleLogout = async () => {
+    await api.logout();
+    setBootstrap(null);
+    setItems([]);
+  };
+
+  const handleRename = async (id: string, title: string) => {
+    const updated = await api.updateMedia(id, { title });
+    setItems((prev) => prev.map((it) => (it.id === id ? updated : it)));
+    showNotice('Titre enregistré.');
+  };
+
+  const handleToggleFavorite = async (id: string) => {
+    const isFav = await api.toggleFavorite(id);
+    setItems((prev) => prev.map((it) => (it.id === id ? { ...it, is_favorite: isFav } : it)));
+    await loadBootstrap();
+  };
+
+  const handleAssignAlbums = async (mediaId: string, albumIds: string[]) => {
+    await api.assignAlbums(mediaId, albumIds);
+    setItems((prev) => prev.map((it) => (it.id === mediaId ? { ...it, album_ids: albumIds } : it)));
+    await loadBootstrap();
+  };
+
+  const handleCopyShareLink = async (item: MediaItem) => {
+    const link = await api.createShareLink(item.id);
+    if (link) {
+      await navigator.clipboard.writeText(link.public_url).catch(() => {});
+      setItems((prev) =>
+        prev.map((it) => (it.id === item.id ? { ...it, share_token: link.token } : it)),
+      );
+      showNotice('Lien de partage copié.');
+    }
+  };
+
+  const handleCreateAlbum = async (name: string) => {
+    await api.createAlbum(name);
+    await loadBootstrap();
+  };
+
+  const handleRenameAlbum = async (id: string, name: string) => {
+    await api.renameAlbum(id, name);
+    await loadBootstrap();
+  };
+
+  const handleDeleteAlbum = async (id: string) => {
+    await api.deleteAlbum(id);
+    if (currentNav.view.kind === 'album' && currentNav.view.albumId === id) {
+      navigate(currentNav.section, { kind: 'clips' });
+    }
+    await loadBootstrap();
+  };
+
+  const handleCreateKeyword = async (label: string) => {
+    await api.createKeyword(label);
+    await loadBootstrap();
+  };
+
+  const handleDeleteKeyword = async (id: string) => {
+    await api.deleteKeyword(id);
+    await loadBootstrap();
+  };
+
+  const handleSaveLocalConfig = async (cfg: LocalConfig) => {
+    await desktop.saveLocalConfig(cfg);
+    setLocalConfig(cfg);
+  };
+
+  if (initializing) {
+    return (
+      <div className="min-h-screen bg-canvas flex items-center justify-center text-xs text-zinc-400">
+        Chargement...
       </div>
+    );
+  }
+
+  if (!bootstrap) {
+    return (
+      <LoginScreen
+        initialServerUrl={localConfig?.server_url ?? 'http://127.0.0.1:8080'}
+        onLogin={handleLogin}
+      />
+    );
+  }
+
+  const isOther = currentNav.section === 'other-library';
+  const activeCounts = isOther ? bootstrap.other_counts : bootstrap.my_counts;
+  const activeAlbums = isOther ? bootstrap.other_albums : bootstrap.my_albums;
+
+  return (
+    <div className="h-screen w-screen bg-canvas text-zinc-100 flex flex-col overflow-hidden">
+      <TopBar
+        user={bootstrap.user}
+        captureStatus={captureStatus}
+        localConfig={localConfig}
+        driveQuota={bootstrap.drive_quota}
+        canGoBack={historyIdx > 0}
+        canGoForward={historyIdx < history.length - 1}
+        onBack={() => setHistoryIdx((i) => Math.max(0, i - 1))}
+        onForward={() => setHistoryIdx((i) => Math.min(history.length - 1, i + 1))}
+        onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
+      />
+
+      <div className="flex-1 flex min-h-0 overflow-hidden relative">
+        <IconRail
+          user={bootstrap.user}
+          activeSection={currentNav.section}
+          onSelectSection={(sec) => {
+            setFilters(DEFAULT_FILTERS);
+            navigate(sec, { kind: 'clips' });
+          }}
+        />
+
+        {/* Desktop Sidebar */}
+        {currentNav.section !== 'settings' && (
+          <div className="hidden md:block h-full">
+            <LibrarySidebar
+              title={isOther ? bootstrap.user.other_display_name : 'MA BIBLIOTHÈQUE'}
+              isReadOnly={isOther}
+              counts={activeCounts}
+              albums={activeAlbums}
+              activeView={currentNav.view}
+              driveQuota={bootstrap.drive_quota}
+              onSelectView={(v) => navigate(currentNav.section, v)}
+              onCreateAlbum={handleCreateAlbum}
+              onRenameAlbum={handleRenameAlbum}
+              onDeleteAlbum={handleDeleteAlbum}
+            />
+          </div>
+        )}
+
+        {/* Mobile Drawer Sidebar */}
+        {mobileMenuOpen && currentNav.section !== 'settings' && (
+          <div className="fixed inset-0 z-40 md:hidden flex">
+            <div className="relative z-10 h-full">
+              <LibrarySidebar
+                title={isOther ? bootstrap.user.other_display_name : 'MA BIBLIOTHÈQUE'}
+                isReadOnly={isOther}
+                counts={activeCounts}
+                albums={activeAlbums}
+                activeView={currentNav.view}
+                driveQuota={bootstrap.drive_quota}
+                onSelectView={(v) => navigate(currentNav.section, v)}
+                onCreateAlbum={handleCreateAlbum}
+                onRenameAlbum={handleRenameAlbum}
+                onDeleteAlbum={handleDeleteAlbum}
+              />
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="absolute top-2 right-2 p-1 rounded bg-surface border border-border text-zinc-300"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div
+              className="flex-1 bg-black/60"
+              onClick={() => setMobileMenuOpen(false)}
+            />
+          </div>
+        )}
+
+        {/* Main Content Area */}
+        {currentNav.section === 'settings' ? (
+          <SettingsPage
+            user={bootstrap.user}
+            driveQuota={bootstrap.drive_quota}
+            localConfig={localConfig}
+            onSaveLocalConfig={handleSaveLocalConfig}
+            onLogout={handleLogout}
+          />
+        ) : currentNav.view.kind === 'keywords' && !isOther ? (
+          <KeywordsManager
+            keywords={bootstrap.my_keywords}
+            onCreate={handleCreateKeyword}
+            onDelete={handleDeleteKeyword}
+          />
+        ) : (
+          <MediaGrid
+            items={items}
+            loading={loadingItems}
+            isOwner={!isOther}
+            otherDisplayName={bootstrap.user.other_display_name}
+            isDesktop={isDesktop}
+            games={bootstrap.games}
+            keywords={bootstrap.my_keywords}
+            albums={activeAlbums}
+            myAlbums={bootstrap.my_albums}
+            filters={filters}
+            onChangeFilters={setFilters}
+            onOpenItem={(item) => {
+              showNotice(`Ouverture de « ${item.title} » (Modale activée en Phase 6)`);
+            }}
+            onRename={handleRename}
+            onToggleFavorite={handleToggleFavorite}
+            onAssignAlbums={handleAssignAlbums}
+            onCopyShareLink={handleCopyShareLink}
+          />
+        )}
+      </div>
+
+      {/* Mobile Bottom Navigation */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 h-14 bg-chrome border-t border-border grid grid-cols-4 z-30">
+        <button
+          type="button"
+          onClick={() => navigate('my-library', { kind: 'clips' })}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] ${
+            currentNav.section === 'my-library' && currentNav.view.kind === 'clips'
+              ? 'text-accent font-medium'
+              : 'text-zinc-400'
+          }`}
+        >
+          <Film className="w-4 h-4" />
+          Clips
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate('my-library', { kind: 'screenshots' })}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] ${
+            currentNav.section === 'my-library' && currentNav.view.kind === 'screenshots'
+              ? 'text-accent font-medium'
+              : 'text-zinc-400'
+          }`}
+        >
+          <Camera className="w-4 h-4" />
+          Captures
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate('other-library', { kind: 'clips' })}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] ${
+            currentNav.section === 'other-library' ? 'text-accent font-medium' : 'text-zinc-400'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+          {bootstrap.user.other_display_name}
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate('settings', { kind: 'clips' })}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] ${
+            currentNav.section === 'settings' ? 'text-accent font-medium' : 'text-zinc-400'
+          }`}
+        >
+          <Settings className="w-4 h-4" />
+          Paramètres
+        </button>
+      </nav>
+
+      {/* Subtle status notice */}
+      {toast && (
+        <div className="fixed bottom-16 md:bottom-4 right-4 z-50 bg-chrome border border-border rounded-md px-3 py-2 text-xs text-zinc-200">
+          {toast}
+        </div>
+      )}
     </div>
   );
 }
