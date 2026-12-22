@@ -17,11 +17,11 @@ Suivi strict de l'exécution séquentielle de `SPEC.md` avec portes de validatio
 - [x] Validation Phase 1 (`cargo check --workspace`, `cargo test -p shared`) + commit `feat(phase-1): monorepo scaffold, shared contracts, and sqlite schema`
 
 ## Phase 2 : Serveur Rust (`crates/server`), Sécurité & Connecteur Google Drive
-- [ ] Implémenter Axum + SQLite WAL + migrations embarquées + seed Argon2id (`Sm16` / `Tm26`, sans route `/register`)
-- [ ] Implémenter auth (cookies `HttpOnly`/`SameSite=Lax`/`Secure` + Bearer token), rate-limit `/api/auth/login`, URLs signées HMAC, chiffrement AES-256-GCM des tokens Drive, en-têtes sécurité, contrôle strict `owner_id` (`403 Forbidden`)
-- [ ] Implémenter CRUD complet (clips, captures, renommage, albums, mots-clés, favoris, réactions `😂 🔥 👍 🤯 💀`, commentaires, changement mot de passe, liens de partage révocables + OpenGraph `/s/:token`)
-- [ ] Implémenter client Google Drive API v3 (`drive.file`, OAuth `/api/admin/drive/connect` & `callback`, resumable upload création & remplacement, suppression, proxy streaming `Range` / `206 Partial Content`, cache miniatures `/data/thumbnails`, quota Drive, service SPA statique)
-- [ ] Écrire et valider les tests d'intégration (`cargo test -p server` à 100 %) + commit `feat(phase-2): axum server, auth security, permissions, and google drive api`
+- [x] Implémenter Axum + SQLite WAL + migrations embarquées + seed Argon2id (`Sm16` / `Tm26`, sans route `/register`)
+- [x] Implémenter auth (cookies `HttpOnly`/`SameSite=Lax`/`Secure` + Bearer token), rate-limit `/api/auth/login`, URLs signées HMAC, chiffrement AES-256-GCM des tokens Drive, en-têtes sécurité, contrôle strict `owner_id` (`403 Forbidden`)
+- [x] Implémenter CRUD complet (clips, captures, renommage, albums, mots-clés, favoris, réactions `😂 🔥 👍 🤯 💀`, commentaires, changement mot de passe, liens de partage révocables + OpenGraph `/s/:token`)
+- [x] Implémenter client Google Drive API v3 (`drive.file`, OAuth `/api/admin/drive/connect` & `callback`, resumable upload création & remplacement, suppression, proxy streaming `Range` / `206 Partial Content`, cache miniatures `/data/thumbnails`, quota Drive, service SPA statique)
+- [x] Écrire et valider les tests d'intégration (`cargo test -p server` à 100 %) + commit `feat(phase-2): axum server, auth security, permissions, and google drive api`
 
 ## Phase 3 : Moteur de Capture Natif Windows (`crates/capture-engine`)
 - [ ] Détection de fenêtre de jeu actif + table d'alias personnalisable + recherche PID processus
@@ -61,3 +61,4 @@ Suivi strict de l'exécution séquentielle de `SPEC.md` avec portes de validatio
 ## Décisions techniques
 - **Phase 0 :** Environnement vérifié et installé : `git 2.54.0`, `rustc/cargo 1.100.1`, `node v26.15.1` (`npm.cmd` utilisé sous PowerShell 5.1 à cause de la politique d'exécution `npm.ps1`), `ffmpeg 9.1`, `WebView2 159.0.4402.72`. Toolchain Rust active `stable-x86_64-pc-windows-gnu` avec WinLibs GCC 16.2.0 (MSVC Build Tools non installé dans un shell non-élevé ; bascule `msvc` possible ultérieurement si besoin).
 - **Phase 1 :** Contrats DTOs partagés verrouillés dans `crates/shared` (4 tests unitaires verts), migrations SQLite complètes créées dans `crates/server/migrations/0001_initial.sql` (11 tables + 10 index), frontend `apps/web` initialisé (React 18 + TS + Vite + Tailwind v3 + Lucide). `apps/desktop/src-tauri` sera ajouté au workspace en Phase 4.
+- **Phase 2 :** Serveur Axum complet avec URLs signées HMAC-SHA256 (15 min) pour un streaming `<video>`/`<img>` identique sur Tauri Desktop et Web mobile, chiffrement AES-256-GCM des tokens OAuth Google Drive en SQLite, fallback `404` JSON dédié sous `/api` (garantissant l'absence de `/api/auth/register`), et trait `DriveStorage` avec `GoogleDriveClient` + `MockDriveClient` (3/3 tests d'intégration verts).

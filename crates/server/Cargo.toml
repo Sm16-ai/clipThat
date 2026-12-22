@@ -3,6 +3,10 @@ name = "server"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "clipthat-server"
 path = "src/main.rs"
@@ -17,3 +21,25 @@ uuid.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+axum = { version = "0.7", features = ["macros"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate", "chrono"] }
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+aes-gcm = "0.10"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots"] }
+async-trait = "0.1"
+dotenvy = "0.15"
+futures-util = "0.3"
+bytes = "1"
+urlencoding = "2"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
