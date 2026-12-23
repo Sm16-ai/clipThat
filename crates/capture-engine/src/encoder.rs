@@ -22,17 +22,59 @@ pub const BT709_COLOR_OUTPUT_ARGS: &[&str] = &[
     "tv",
 ];
 
-/// Frame-level `setparams` filter enforcing BT.709 TV-range metadata (zero pixel copy on GPU surfaces).
+/// Frame-level `setparams` filter enforcing BT.709 TV-range metadata on already-converted YUV frames.
 pub const BT709_SETPARAMS_FILTER: &str =
     "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
 
-/// Bitstream filter enforcing BT.709 TV-range VUI flags directly in the H.264/HEVC SPS headers
-/// at zero CPU/GPU copy cost, ensuring MPEG-TS -> MP4 `-c:v copy` remuxes keep exact BT.709 tags.
-pub fn bt709_vui_bsf(encoder: &str) -> Option<&'static str> {
-    if encoder.contains("hevc") {
-        Some("hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0")
-    } else {
-        Some("h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0")
+/// Detected color mode for the DXGI Desktop Duplication output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayColorMode {
+    /// Standard 8-bit SDR surface (`bgra` full range -> single clean BT.709 TV `nv12` conversion).
+    Sdr,
+    /// True HDR10 (PQ `smpte2084`) or HLG (`arib-std-b67`) surface requiring HDR -> SDR tone-mapping.
+    HdrPqOrHlg,
+}
+
+/// Probes whether the target DXGI output is actively emitting a true HDR10 PQ / HLG stream.
+/// Returns `DisplayColorMode::Sdr` for standard SDR monitors and SDR games (e.g. Rocket League),
+/// preventing accidental HDR tone-mapping on SDR content.
+pub fn detect_display_color_mode(ffmpeg_path: &str, output_idx: u32) -> DisplayColorMode {
+    #[cfg(not(windows))]
+    {
+        let _ = (ffmpeg_path, output_idx);
+        return DisplayColorMode::Sdr;
+    }
+
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new(ffmpeg_path);
+        configure_hidden_command(&mut cmd);
+        cmd.args([
+            "-hide_banner",
+            "-init_hw_device",
+            "d3d11va=dx",
+            "-filter_hw_device",
+            "dx",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("ddagrab=output_idx={output_idx}:output_fmt=auto:framerate=30"),
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ]);
+        if let Ok(out) = cmd.output() {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            if stderr.contains("smpte2084") || stderr.contains("arib-std-b67") {
+                tracing::info!(
+                    "Detected true HDR10/HLG display stream on output_idx={output_idx}; enabling Hable HDR->SDR tonemap"
+                );
+                return DisplayColorMode::HdrPqOrHlg;
+            }
+        }
+        DisplayColorMode::Sdr
     }
 }
 
@@ -413,9 +455,12 @@ pub fn encoder_live_capture_args(
     }
 }
 
-/// Builds FFmpeg arguments for 100% GPU zero-copy DXGI Desktop Duplication (`ddagrab`) -> D3D11 -> NVENC.
-/// When `resolution` is `Native` (Source) or already matches `src_h`, zero `-vf` / `hwdownload` / `swscale`
-/// is used so frames stay strictly in GPU VRAM from DXGI capture to NVENC bitstream output.
+/// Builds FFmpeg arguments for DXGI Desktop Duplication (`ddagrab`) -> true BT.709 TV NV12 -> NVENC.
+/// - In `DisplayColorMode::Sdr`: captures 8-bit `bgra` (`output_fmt=8bit`) and performs ONE clean
+///   `RGB Full (0-255) -> NV12 BT.709 Limited (16-235)` conversion (avoiding NVENC's internal BT.601
+///   matrix + relabeling green-channel shift and double range compression).
+/// - In `DisplayColorMode::HdrPqOrHlg`: captures `output_fmt=auto` and applies `zscale` +
+///   `tonemap=hable:desat=0` -> BT.709 TV `nv12`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_ddagrab_ffmpeg_args(
     output_idx: u32,
@@ -426,14 +471,20 @@ pub fn build_ddagrab_ffmpeg_args(
     user_bitrate_kbps: u32,
     encoder: &str,
     profile: PerformanceProfile,
+    color_mode: DisplayColorMode,
 ) -> Vec<String> {
     let fps = fps.clamp(30, 120);
     let (target_kbps, maxrate_kbps, bufsize_kbps, cq) =
         live_capture_bitrate_plan_for_profile(resolution, fps, user_bitrate_kbps, profile);
 
+    let output_fmt = match color_mode {
+        DisplayColorMode::Sdr => "8bit",
+        DisplayColorMode::HdrPqOrHlg => "auto",
+    };
+
     let mut dda_opts = vec![
         format!("output_idx={output_idx}"),
-        "output_fmt=8bit".to_string(),
+        format!("output_fmt={output_fmt}"),
         format!("framerate={fps}"),
         "draw_mouse=1".to_string(),
         "dup_frames=1".to_string(),
@@ -461,24 +512,36 @@ pub fn build_ddagrab_ffmpeg_args(
         lavfi_src,
     ];
 
-    // Zero-copy GPU path for Native/Source or matching resolution: `setparams` only updates
-    // frame metadata in-place (no hwdownload / no CPU swscale) so NVENC writes proper BT.709 TV
-    // VUI headers instead of `color_range=pc` + `color_space=gbr`.
     let downscale_h = match resolution {
         VideoResolution::P720 if src_h != 720 => Some(720),
         VideoResolution::P1080 if src_h != 1080 => Some(1080),
         VideoResolution::P1440 if src_h != 1440 => Some(1440),
         _ => None,
     };
-    if let Some(th) = downscale_h {
-        args.extend([
-            "-vf".to_string(),
-            format!(
-                "hwdownload,format=bgra,scale=-2:{th}:flags=fast_bilinear:in_range=full:out_range=tv:out_color_matrix=bt709,format=nv12,{BT709_SETPARAMS_FILTER}"
-            ),
-        ]);
-    } else {
-        args.extend(["-vf".to_string(), BT709_SETPARAMS_FILTER.to_string()]);
+
+    match color_mode {
+        DisplayColorMode::Sdr => {
+            let vf = if let Some(th) = downscale_h {
+                format!(
+                    "hwdownload,format=bgra,scale=-2:{th}:flags=fast_bilinear:in_range=full:out_range=tv:out_color_matrix=bt709,format=nv12,{BT709_SETPARAMS_FILTER}"
+                )
+            } else {
+                format!(
+                    "hwdownload,format=bgra,scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=fast_bilinear,format=nv12,{BT709_SETPARAMS_FILTER}"
+                )
+            };
+            args.extend(["-vf".to_string(), vf]);
+        }
+        DisplayColorMode::HdrPqOrHlg => {
+            args.extend(["-filter_threads".to_string(), "4".to_string()]);
+            let scale_suffix = downscale_h
+                .map(|th| format!(",scale=-2:{th}:flags=fast_bilinear"))
+                .unwrap_or_default();
+            let vf = format!(
+                "hwdownload,format=rgbaf16le,zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv{scale_suffix},format=nv12,{BT709_SETPARAMS_FILTER}"
+            );
+            args.extend(["-vf".to_string(), vf]);
+        }
     }
 
     args.extend(["-c:v".to_string(), encoder.to_string()]);
@@ -490,9 +553,6 @@ pub fn build_ddagrab_ffmpeg_args(
         cq,
     ));
     args.extend(BT709_COLOR_OUTPUT_ARGS.iter().map(|s| (*s).to_string()));
-    if let Some(bsf) = bt709_vui_bsf(encoder) {
-        args.extend(["-bsf:v".to_string(), bsf.to_string()]);
-    }
     args.extend([
         "-g".to_string(),
         (fps * 2).to_string(),
@@ -535,7 +595,7 @@ pub fn detect_ddagrab_support(ffmpeg_path: &str, encoder: &str) -> bool {
             "-i",
             "ddagrab=output_idx=0:output_fmt=8bit:framerate=30:draw_mouse=1",
             "-vf",
-            BT709_SETPARAMS_FILTER,
+            "hwdownload,format=bgra,scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=fast_bilinear,format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
             "-frames:v",
             "1",
             "-c:v",
@@ -661,7 +721,7 @@ mod tests {
         assert!(live_args.contains(&"16000k".to_string()));
         assert!(!live_args.contains(&"ll".to_string()));
 
-        // Source / 1440p on 1440p display -> pure GPU zero-copy (no hwdownload) with BT.709 TV setparams
+        // Source / 1440p SDR -> single clean RGB Full -> NV12 BT.709 TV conversion (no BT.601 relabeling hack, no tonemap)
         let dda_source = build_ddagrab_ffmpeg_args(
             0,
             None,
@@ -671,21 +731,25 @@ mod tests {
             16_000,
             "h264_nvenc",
             PerformanceProfile::Max,
+            DisplayColorMode::Sdr,
         );
         assert!(dda_source.iter().any(|a| {
             a == "ddagrab=output_idx=0:output_fmt=8bit:framerate=60:draw_mouse=1:dup_frames=1"
         }));
-        assert!(dda_source.contains(&BT709_SETPARAMS_FILTER.to_string()));
+        assert!(dda_source.iter().any(|a| {
+            a.contains("scale=in_range=full:out_range=tv:out_color_matrix=bt709")
+                && a.contains("format=nv12")
+                && a.contains(BT709_SETPARAMS_FILTER)
+        }));
         assert!(dda_source.contains(&"-colorspace".to_string()));
         assert!(dda_source.contains(&"bt709".to_string()));
         assert!(dda_source.contains(&"-color_range".to_string()));
         assert!(dda_source.contains(&"tv".to_string()));
-        assert!(dda_source.iter().any(|a| {
-            a == "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"
-        }));
-        assert!(!dda_source.iter().any(|a| a.contains("hwdownload")));
+        assert!(!dda_source.iter().any(|a| a.contains("h264_metadata")));
+        assert!(!dda_source.iter().any(|a| a.contains("tonemap")));
 
-        let dda_1440 = build_ddagrab_ffmpeg_args(
+        // True HDR10/HLG -> applies Hable HDR->SDR tonemap to BT.709 TV
+        let dda_hdr = build_ddagrab_ffmpeg_args(
             1,
             None,
             1440,
@@ -694,11 +758,14 @@ mod tests {
             16_000,
             "h264_nvenc",
             PerformanceProfile::Balanced,
+            DisplayColorMode::HdrPqOrHlg,
         );
-        assert!(dda_1440.iter().any(|a| {
-            a == "ddagrab=output_idx=1:output_fmt=8bit:framerate=60:draw_mouse=1:dup_frames=1"
+        assert!(dda_hdr.iter().any(|a| {
+            a == "ddagrab=output_idx=1:output_fmt=auto:framerate=60:draw_mouse=1:dup_frames=1"
         }));
-        assert!(!dda_1440.iter().any(|a| a.contains("hwdownload")));
+        assert!(dda_hdr
+            .iter()
+            .any(|a| a.contains("tonemap=tonemap=hable:desat=0") && a.contains("zscale=p=bt709:t=bt709:m=bt709:r=tv")));
 
         // Explicit downscale 1080p on 1440p display -> applies fast_bilinear scale + BT.709 TV conversion
         let dda_1080 = build_ddagrab_ffmpeg_args(
@@ -710,6 +777,7 @@ mod tests {
             12_000,
             "h264_nvenc",
             PerformanceProfile::Balanced,
+            DisplayColorMode::Sdr,
         );
         assert!(dda_1080.contains(&"-vf".to_string()));
         assert!(dda_1080

@@ -120,6 +120,7 @@ pub enum PerformanceProfile {
     Eco,
     Balanced,
     Max,
+    Custom,
 }
 
 impl Default for PerformanceProfile {
@@ -130,11 +131,12 @@ impl Default for PerformanceProfile {
 
 impl PerformanceProfile {
     /// Maximum upload throughput in bytes/sec (`None` = unlimited).
+    /// For `Custom`, use `PerformanceConfig::effective_upload_rate_limit_bytes_per_sec`.
     pub fn upload_rate_limit_bytes_per_sec(self) -> Option<u64> {
         match self {
-            PerformanceProfile::Eco => Some(250 * 1024),      // ~250 KiB/s (~2 Mbps)
+            PerformanceProfile::Eco => Some(250 * 1024),       // ~250 KiB/s (~2 Mbps)
             PerformanceProfile::Balanced => Some(1024 * 1024), // ~1 MiB/s (~8 Mbps)
-            PerformanceProfile::Max => None,
+            PerformanceProfile::Max | PerformanceProfile::Custom => None,
         }
     }
 
@@ -143,13 +145,16 @@ impl PerformanceProfile {
         match self {
             PerformanceProfile::Eco => Some(250),
             PerformanceProfile::Balanced => Some(1024),
-            PerformanceProfile::Max => None,
+            PerformanceProfile::Max | PerformanceProfile::Custom => None,
         }
     }
 
     /// Whether FFmpeg capture/muxing processes should run at Windows `BELOW_NORMAL_PRIORITY_CLASS`.
     pub fn low_priority_ffmpeg(self) -> bool {
-        matches!(self, PerformanceProfile::Eco | PerformanceProfile::Balanced)
+        matches!(
+            self,
+            PerformanceProfile::Eco | PerformanceProfile::Balanced | PerformanceProfile::Custom
+        )
     }
 
     pub fn is_eco(self) -> bool {
@@ -161,12 +166,20 @@ impl PerformanceProfile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn default_custom_upload_mbps() -> f32 {
+    2.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PerformanceConfig {
     #[serde(default)]
     pub profile: PerformanceProfile,
     #[serde(default)]
     pub pause_uploads_while_gaming: bool,
+    #[serde(default = "default_custom_upload_mbps")]
+    pub custom_upload_limit_mbps: f32,
+    #[serde(default)]
+    pub pause_uploads_in_rl_match: bool,
 }
 
 impl Default for PerformanceConfig {
@@ -174,14 +187,46 @@ impl Default for PerformanceConfig {
         Self {
             profile: PerformanceProfile::Balanced,
             pause_uploads_while_gaming: false,
+            custom_upload_limit_mbps: default_custom_upload_mbps(),
+            pause_uploads_in_rl_match: false,
         }
     }
+}
+
+impl PerformanceConfig {
+    pub fn effective_upload_rate_limit_bytes_per_sec(&self) -> Option<u64> {
+        match self.profile {
+            PerformanceProfile::Custom => {
+                if !self.custom_upload_limit_mbps.is_finite() || self.custom_upload_limit_mbps <= 0.0
+                {
+                    None
+                } else {
+                    let bytes = (self.custom_upload_limit_mbps as f64 * 1024.0 * 1024.0)
+                        .round()
+                        .max(32_768.0) as u64;
+                    Some(bytes)
+                }
+            }
+            other => other.upload_rate_limit_bytes_per_sec(),
+        }
+    }
+
+    pub fn effective_upload_rate_limit_kbps(&self) -> Option<u32> {
+        self.effective_upload_rate_limit_bytes_per_sec()
+            .map(|bps| (bps / 1024).max(1) as u32)
+    }
+}
+
+fn default_timezone() -> String {
+    "auto".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemConfig {
     pub auto_start_windows: bool,
     pub minimize_to_tray_on_close: bool,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
 }
 
 impl Default for SystemConfig {
@@ -189,6 +234,7 @@ impl Default for SystemConfig {
         Self {
             auto_start_windows: false,
             minimize_to_tray_on_close: true,
+            timezone: default_timezone(),
         }
     }
 }

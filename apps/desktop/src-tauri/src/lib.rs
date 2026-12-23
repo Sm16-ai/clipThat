@@ -6,7 +6,7 @@ mod local_media;
 mod tray;
 mod upload_queue;
 
-use capture_engine::CaptureManager;
+use capture_engine::{CaptureManager, RlStatsClient};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -94,9 +94,12 @@ pub fn run() {
                 ffmpeg_path.clone(),
                 rt_handle.clone(),
             );
+            let rl_stats = RlStatsClient::start(rt_handle.clone());
             let upload_queue = UploadQueue::new(
+                app.handle().clone(),
                 config_arc.clone(),
                 capture_mgr.clone(),
+                rl_stats.clone(),
                 rt_handle.clone(),
             );
 
@@ -118,6 +121,7 @@ pub fn run() {
                 allow_exit: allow_exit_setup,
                 pending_update_check: pending_update_setup,
                 capture: capture_mgr,
+                rl_stats,
                 upload_queue,
                 ffmpeg_path,
                 ffprobe_path,
@@ -139,6 +143,8 @@ pub fn run() {
             commands::get_upload_queue_status,
             commands::force_upload_queue_now,
             commands::consume_pending_update_check,
+            commands::configure_rl_stats_api,
+            commands::get_rl_api_state,
             commands::test_feedback_sound,
             commands::window_minimize,
             commands::window_toggle_maximize,

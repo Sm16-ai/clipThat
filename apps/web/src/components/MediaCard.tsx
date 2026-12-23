@@ -71,7 +71,7 @@ export function MediaCard({
 
   const thumbSrc = resolveMediaUrl(item.thumbnail_url);
   const streamSrc = resolveMediaUrl(item.stream_url);
-  const totalReactions = item.reactions.reduce((acc, r) => acc + r.count, 0);
+  const visibleReactions = item.reactions.filter((r) => r.count > 0);
 
   useEffect(() => {
     setThumbFailed(false);
@@ -374,13 +374,21 @@ export function MediaCard({
 
         {/* Subtle Footer */}
         <div className="pt-1.5 border-t border-border/80 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-[11px] text-zinc-400 tabular-nums">
-            {totalReactions > 0 && (
-              <span className="inline-flex items-center gap-1 text-zinc-300">
-                <span>{item.reactions[0]?.emoji}</span>
-                <span>{totalReactions}</span>
+          <div className="flex items-center flex-wrap gap-1.5 text-[11px] text-zinc-400 tabular-nums min-w-0">
+            {visibleReactions.map((r) => (
+              <span
+                key={r.emoji}
+                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[11px] leading-none ${
+                  r.reacted_by_me
+                    ? 'bg-accent-subtle border-accent/60 text-zinc-100'
+                    : 'bg-chrome/80 border-border/70 text-zinc-300'
+                }`}
+                title={`${r.count} réaction${r.count > 1 ? 's' : ''} ${r.emoji}`}
+              >
+                <span>{r.emoji}</span>
+                <span>{r.count}</span>
               </span>
-            )}
+            ))}
             <button
               type="button"
               onClick={() => onOpen(item, false)}

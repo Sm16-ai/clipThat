@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{Local, Utc};
 use parking_lot::Mutex;
 use shared::{CaptureState, CaptureStatus, LocalConfig, MediaType, ScreenshotFormat};
 use std::io::{Read, Write};
@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::editor::probe_media;
 use crate::encoder::{
     build_ddagrab_ffmpeg_args, configure_capture_command, detect_best_encoder,
-    detect_ddagrab_support, encoder_live_capture_args, encoder_name,
+    detect_ddagrab_support, detect_display_color_mode, encoder_live_capture_args, encoder_name,
     live_capture_bitrate_plan_for_profile, resolution_scale_filter, BT709_COLOR_OUTPUT_ARGS,
     BT709_SETPARAMS_FILTER,
 };
@@ -394,6 +394,7 @@ impl CaptureManager {
                 };
 
                 let src_h = crop_region.map(|(_, _, _, h)| h).unwrap_or(game.monitor_height);
+                let color_mode = detect_display_color_mode(&ffmpeg_path, game.monitor_output_idx);
                 let args = build_ddagrab_ffmpeg_args(
                     game.monitor_output_idx,
                     crop_region,
@@ -403,6 +404,7 @@ impl CaptureManager {
                     user_bitrate,
                     &enc,
                     perf_profile,
+                    color_mode,
                 );
 
                 let mut cmd = Command::new(&ffmpeg_path);
@@ -575,7 +577,7 @@ impl CaptureManager {
         let temp_dir = std::env::temp_dir().join("ClipThat");
         let _ = std::fs::create_dir_all(&temp_dir);
         let id = Uuid::new_v4().to_string();
-        let timestamp_label = Utc::now().format("%d/%m %H:%M").to_string();
+        let timestamp_label = format_title_timestamp(&cfg.system.timezone);
         let live_game_name = detect_active_game(&cfg.capture.game_aliases)
             .map(|g| g.game_name)
             .filter(|n| !n.trim().is_empty())
@@ -967,4 +969,15 @@ fn spawn_rawvideo_fallback_encoder(
     }
 
     Ok((ChildGuard::new(child), stdin, reader_stop))
+}
+
+/// Formats `DD/MM HH:MM` in the user's configured IANA timezone (or local system timezone if `"auto"`).
+fn format_title_timestamp(timezone: &str) -> String {
+    let tz_trimmed = timezone.trim();
+    if !tz_trimmed.is_empty() && !tz_trimmed.eq_ignore_ascii_case("auto") {
+        if let Ok(tz) = tz_trimmed.parse::<chrono_tz::Tz>() {
+            return Utc::now().with_timezone(&tz).format("%d/%m %H:%M").to_string();
+        }
+    }
+    Local::now().format("%d/%m %H:%M").to_string()
 }

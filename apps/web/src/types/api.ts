@@ -121,7 +121,14 @@ export interface AppBootstrapResponse {
 export type VideoResolution = 'p720' | 'p1080' | 'p1440' | 'native';
 export type VideoEncoderChoice = 'auto' | 'nvenc' | 'amf' | 'qsv' | 'x264';
 export type ScreenshotFormat = 'png' | 'webp';
-export type PerformanceProfile = 'eco' | 'balanced' | 'max';
+export type PerformanceProfile = 'eco' | 'balanced' | 'max' | 'custom';
+export type RlApiConnectionState = 'not_detected' | 'menu_or_freeplay' | 'in_match';
+
+export interface RlApiSetupResult {
+  ini_path: string;
+  already_configured: boolean;
+  restart_required: boolean;
+}
 
 export interface LocalConfig {
   server_url: string;
@@ -155,10 +162,13 @@ export interface LocalConfig {
   system: {
     auto_start_windows: boolean;
     minimize_to_tray_on_close: boolean;
+    timezone: string;
   };
   performance: {
     profile: PerformanceProfile;
     pause_uploads_while_gaming: boolean;
+    custom_upload_limit_mbps: number;
+    pause_uploads_in_rl_match: boolean;
   };
 }
 
@@ -180,6 +190,13 @@ export interface UploadQueueStatus {
   active_game_name: string | null;
   active_progress_percent: number | null;
   rate_limit_kbps: number | null;
+  bytes_sent: number;
+  total_bytes: number;
+  current_speed_bps: number;
+  pause_reason: string | null;
+  rl_api_state: RlApiConnectionState;
+  queue_index: number;
+  queue_total: number;
 }
 
 export interface AudioDeviceInfo {

@@ -58,7 +58,7 @@ pub async fn toggle_reaction(
         .bind(&media_id)
         .bind(&auth.profile.id)
         .bind(&req.emoji)
-        .bind(Utc::now().to_rfc3339())
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .execute(&state.pool)
         .await?;
     }
@@ -144,7 +144,7 @@ pub async fn create_comment(
     }
 
     let id = Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     sqlx::query(
         "INSERT INTO comments (id, media_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -223,7 +223,7 @@ pub async fn create_share_link(
         pair
     } else {
         let new_token = generate_random_token(18);
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         sqlx::query("DELETE FROM share_links WHERE media_id = ?")
             .bind(&media_id)
             .execute(&state.pool)
@@ -273,7 +273,7 @@ pub async fn revoke_share_link(
     }
 
     sqlx::query("UPDATE share_links SET revoked_at = ? WHERE media_id = ? AND revoked_at IS NULL")
-        .bind(Utc::now().to_rfc3339())
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .bind(&media_id)
         .execute(&state.pool)
         .await?;

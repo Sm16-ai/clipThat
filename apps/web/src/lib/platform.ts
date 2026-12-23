@@ -10,6 +10,8 @@ import type {
   EditJobSpec,
   EditProgressEvent,
   LocalConfig,
+  RlApiConnectionState,
+  RlApiSetupResult,
   UploadQueueStatus,
 } from '../types/api';
 
@@ -66,6 +68,20 @@ export const desktop = {
   async forceUploadQueueNow(): Promise<void> {
     if (!isTauri()) return;
     await invoke('force_upload_queue_now');
+  },
+
+  async configureRlStatsApi(): Promise<RlApiSetupResult> {
+    return await invoke<RlApiSetupResult>('configure_rl_stats_api');
+  },
+
+  async getRlApiState(): Promise<RlApiConnectionState> {
+    if (!isTauri()) return 'not_detected';
+    return await invoke<RlApiConnectionState>('get_rl_api_state');
+  },
+
+  async onUploadProgress(cb: (st: UploadQueueStatus) => void): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return await listen<UploadQueueStatus>('upload-progress', (event) => cb(event.payload));
   },
 
   async consumePendingUpdateCheck(): Promise<boolean> {

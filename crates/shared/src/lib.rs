@@ -62,12 +62,14 @@ mod tests {
         assert_eq!(parsed.performance.profile, PerformanceProfile::Balanced);
         assert!(!parsed.performance.pause_uploads_while_gaming);
 
-        // Backward compatibility: legacy config.json without `performance` field
+        // Backward compatibility: legacy config.json without `performance` or `timezone` field
         let legacy_json = r#"{"server_url":"https://sm16.fun"}"#;
         let legacy: LocalConfig =
             serde_json::from_str(legacy_json).expect("deserialize legacy LocalConfig");
         assert_eq!(legacy.performance.profile, PerformanceProfile::Balanced);
         assert!(!legacy.performance.pause_uploads_while_gaming);
+        assert!(!legacy.performance.pause_uploads_in_rl_match);
+        assert_eq!(legacy.system.timezone, "auto");
         assert_eq!(
             PerformanceProfile::Eco.upload_rate_limit_bytes_per_sec(),
             Some(250 * 1024)
@@ -80,6 +82,22 @@ mod tests {
             PerformanceProfile::Max.upload_rate_limit_bytes_per_sec(),
             None
         );
+
+        let custom_5 = PerformanceConfig {
+            profile: PerformanceProfile::Custom,
+            custom_upload_limit_mbps: 5.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_5.effective_upload_rate_limit_bytes_per_sec(),
+            Some(5 * 1024 * 1024)
+        );
+        let custom_unlimited = PerformanceConfig {
+            profile: PerformanceProfile::Custom,
+            custom_upload_limit_mbps: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(custom_unlimited.effective_upload_rate_limit_bytes_per_sec(), None);
     }
 
     #[test]

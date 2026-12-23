@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Clock,
   Cloud,
   Download,
   Gauge,
@@ -9,19 +10,21 @@ import {
   RefreshCw,
   Save,
   Volume2,
+  Wrench,
   Keyboard,
   Mic,
   Cpu,
 } from 'lucide-react';
 import type { Update } from '@tauri-apps/plugin-updater';
-import { api } from '../lib/api';
-import { formatBytes } from '../lib/format';
+import { api, formatError } from '../lib/api';
+import { COMMON_TIMEZONES, formatBytes, getResolvedTimeZone } from '../lib/format';
 import { desktop, isTauri } from '../lib/platform';
 import type {
   AudioDeviceInfo,
   DriveQuota,
   LocalConfig,
   PerformanceProfile,
+  RlApiConnectionState,
   ScreenshotFormat,
   UserProfile,
   VideoEncoderChoice,
@@ -37,11 +40,14 @@ interface SettingsPageProps {
   user: UserProfile;
   driveQuota: DriveQuota;
   localConfig: LocalConfig | null;
+  rlApiState: RlApiConnectionState;
+  timezone: string;
   appVersion: string;
   updateCheckState: UpdateCheckState;
   availableUpdate: Update | null;
   updatingApp: boolean;
   updatePercent: number | null;
+  onChangeTimezone: (tz: string) => void;
   onCheckForUpdate: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
   onSaveLocalConfig: (cfg: LocalConfig) => Promise<void>;
@@ -83,17 +89,29 @@ const PERFORMANCE_PRESETS: Array<{
       'Upload immédiat sans limite de débit, performances et qualité maximales.',
     defaultPauseInGame: false,
   },
+  {
+    id: 'custom',
+    level: 'Niveau 4',
+    title: 'Personnalisé',
+    subtitle: 'Débit libre en Mo/s',
+    details:
+      'Choisissez librement votre limite d’upload en Mo/s (0 = illimité). Applicable à chaud sans couper l’upload en cours.',
+    defaultPauseInGame: false,
+  },
 ];
 
 export function SettingsPage({
   user,
   driveQuota,
   localConfig,
+  rlApiState,
+  timezone,
   appVersion,
   updateCheckState,
   availableUpdate,
   updatingApp,
   updatePercent,
+  onChangeTimezone,
   onCheckForUpdate,
   onInstallUpdate,
   onSaveLocalConfig,
@@ -114,6 +132,37 @@ export function SettingsPage({
   // Game alias adder
   const [aliasExe, setAliasExe] = useState('');
   const [aliasName, setAliasName] = useState('');
+
+  // Rocket League Stats API setup feedback
+  const [configuringRlApi, setConfiguringRlApi] = useState(false);
+  const [rlSetupMsg, setRlSetupMsg] = useState<string | null>(null);
+  const [rlSetupErr, setRlSetupErr] = useState<string | null>(null);
+
+  const handleConfigureRlApi = async () => {
+    setConfiguringRlApi(true);
+    setRlSetupMsg(null);
+    setRlSetupErr(null);
+    try {
+      const res = await desktop.configureRlStatsApi();
+      if (res.already_configured) {
+        setRlSetupMsg(
+          `API Rocket League déjà configurée (${res.ini_path}).`,
+        );
+      } else if (res.restart_required) {
+        setRlSetupMsg(
+          `TAStatsAPI.ini configuré (${res.ini_path}). Redémarrez Rocket League pour activer l’API.`,
+        );
+      } else {
+        setRlSetupMsg(
+          `TAStatsAPI.ini configuré (${res.ini_path}). L’API sera active au prochain lancement de Rocket League.`,
+        );
+      }
+    } catch (err) {
+      setRlSetupErr(formatError(err, 'Impossible de configurer TAStatsAPI.ini'));
+    } finally {
+      setConfiguringRlApi(false);
+    }
+  };
 
   useEffect(() => {
     setCfg(localConfig);
@@ -242,11 +291,51 @@ export function SettingsPage({
         </div>
       </section>
 
+      {/* Timezone (Web & Desktop) */}
+      <section className="bg-surface border border-border rounded-lg p-4 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-zinc-400" />
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+              Fuseau horaire
+            </h2>
+          </div>
+          <span className="text-[11px] text-zinc-400">
+            Actif : {getResolvedTimeZone(timezone)}
+          </span>
+        </div>
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+          <select
+            value={timezone}
+            onChange={(e) => {
+              const nextTz = e.target.value;
+              onChangeTimezone(nextTz);
+              if (cfg) {
+                setCfg({
+                  ...cfg,
+                  system: { ...cfg.system, timezone: nextTz },
+                });
+              }
+            }}
+            className="sm:w-80 bg-canvas border border-border rounded-md px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-zinc-500"
+          >
+            {COMMON_TIMEZONES.map((tz) => (
+              <option key={tz.value} value={tz.value}>
+                {tz.label}
+              </option>
+            ))}
+          </select>
+          <p className="text-[11px] text-zinc-500">
+            Utilisé pour l&apos;affichage des dates/heures et les titres automatiques de clips.
+          </p>
+        </div>
+      </section>
+
       {/* Desktop-Only Local Settings */}
       {isDesktop && cfg && (
         <form onSubmit={handleSaveDesktopConfig} className="space-y-5">
           {/* Performance Réseau & Disque (Local to this PC) */}
-          <section className="bg-surface border border-border rounded-lg p-4 space-y-3">
+          <section className="bg-surface border border-border rounded-lg p-4 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Gauge className="w-4 h-4 text-zinc-400" />
@@ -254,10 +343,12 @@ export function SettingsPage({
                   Performance Réseau &amp; Disque (Local à ce PC)
                 </h2>
               </div>
-              <span className="text-[10px] text-zinc-500">Non synchronisé entre PC</span>
+              <span className="text-[10px] text-zinc-500">
+                Changement à chaud sans annuler l&apos;upload
+              </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {PERFORMANCE_PRESETS.map((preset) => {
                 const active = (cfg.performance?.profile ?? 'balanced') === preset.id;
                 return (
@@ -270,6 +361,10 @@ export function SettingsPage({
                         performance: {
                           profile: preset.id,
                           pause_uploads_while_gaming: preset.defaultPauseInGame,
+                          custom_upload_limit_mbps:
+                            cfg.performance?.custom_upload_limit_mbps ?? 2,
+                          pause_uploads_in_rl_match:
+                            cfg.performance?.pause_uploads_in_rl_match ?? false,
                         },
                       })
                     }
@@ -298,6 +393,106 @@ export function SettingsPage({
               })}
             </div>
 
+            {/* Level 4 Custom Upload Speed Input */}
+            {(cfg.performance?.profile ?? 'balanced') === 'custom' && (
+              <div className="bg-canvas border border-border rounded-md p-3 flex flex-wrap items-center gap-3">
+                <label className="text-xs text-zinc-300 font-medium">
+                  Limite d&apos;upload personnalisée (Mo/s)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={200}
+                  step={0.1}
+                  value={cfg.performance?.custom_upload_limit_mbps ?? 2}
+                  onChange={(e) => {
+                    const val = Math.max(0, Number(e.target.value));
+                    setCfg({
+                      ...cfg,
+                      performance: {
+                        ...cfg.performance,
+                        profile: 'custom',
+                        custom_upload_limit_mbps: Number.isFinite(val) ? val : 0,
+                      },
+                    });
+                  }}
+                  className="w-28 bg-surface border border-border rounded-md px-2.5 py-1 text-xs text-zinc-100 tabular-nums"
+                />
+                <span className="text-[11px] text-zinc-500">
+                  Ex. 0.5, 2, 5 Mo/s • Mettez <strong>0</strong> pour illimité
+                </span>
+              </div>
+            )}
+
+            {/* Rocket League Stats API Smart Pause Toggle + Live Badge + Auto-Config */}
+            <div className="pt-2 border-t border-border/80 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2 text-xs text-zinc-200 font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cfg.performance?.pause_uploads_in_rl_match ?? false}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        performance: {
+                          ...cfg.performance,
+                          profile: cfg.performance?.profile ?? 'balanced',
+                          pause_uploads_in_rl_match: e.target.checked,
+                        },
+                      })
+                    }
+                    className="accent-[var(--accent)]"
+                  />
+                  Éviter d&apos;upload pendant les games Rocket League (API RL)
+                </label>
+
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium ${
+                    rlApiState === 'in_match'
+                      ? 'bg-amber-950/50 border-amber-700/70 text-amber-300'
+                      : rlApiState === 'menu_or_freeplay'
+                        ? 'bg-emerald-950/50 border-emerald-800/70 text-emerald-300'
+                        : 'bg-canvas border-border text-zinc-400'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      rlApiState === 'in_match'
+                        ? 'bg-amber-400'
+                        : rlApiState === 'menu_or_freeplay'
+                          ? 'bg-emerald-400'
+                          : 'bg-zinc-500'
+                    }`}
+                  />
+                  {rlApiState === 'in_match'
+                    ? 'RL : En match — uploads en pause'
+                    : rlApiState === 'menu_or_freeplay'
+                      ? 'RL : Menu / Freeplay — uploads actifs'
+                      : 'RL : API non détectée'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={configuringRlApi}
+                  onClick={handleConfigureRlApi}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-chrome hover:bg-surface-hover disabled:opacity-50 border border-border text-xs text-zinc-200"
+                >
+                  <Wrench className="w-3.5 h-3.5 text-accent" />
+                  {configuringRlApi
+                    ? 'Configuration...'
+                    : "Activer / Configurer l'API Rocket League automatiquement"}
+                </button>
+                <span className="text-[11px] text-zinc-500">
+                  Met les uploads en pause en match en ligne/privé et reprend automatiquement en Freeplay &amp; menu.
+                </span>
+              </div>
+
+              {rlSetupMsg && <p className="text-[11px] text-emerald-400">{rlSetupMsg}</p>}
+              {rlSetupErr && <p className="text-[11px] text-red-400">{rlSetupErr}</p>}
+            </div>
+
             <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer pt-1">
               <input
                 type="checkbox"
@@ -306,6 +501,7 @@ export function SettingsPage({
                   setCfg({
                     ...cfg,
                     performance: {
+                      ...cfg.performance,
                       profile: cfg.performance?.profile ?? 'balanced',
                       pause_uploads_while_gaming: e.target.checked,
                     },
@@ -313,7 +509,7 @@ export function SettingsPage({
                 }
                 className="accent-[var(--accent)]"
               />
-              Mettre les uploads en pause pendant un jeu (reprise automatique à la fermeture)
+              Mettre les uploads en pause pendant tout jeu (reprise automatique à la fermeture)
             </label>
           </section>
 

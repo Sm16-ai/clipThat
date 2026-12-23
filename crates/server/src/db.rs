@@ -59,7 +59,7 @@ async fn seed_user(
         return Ok(());
     }
 
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let password_hash = hash_password(initial_password)?;
 
     sqlx::query(

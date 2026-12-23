@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { CheckSquare, Eye, Hash, Search, Star, Trash2, X } from 'lucide-react';
+import { CheckSquare, Eye, Gamepad2, Hash, Search, Star, Trash2, X } from 'lucide-react';
 import { formatDateSeparatorLabel, getDateGroupKey } from '../lib/format';
 import type { Album, KeywordTag, MediaItem } from '../types/api';
 import { MediaCard } from './MediaCard';
@@ -24,6 +24,7 @@ interface MediaGridProps {
   albums: Album[];
   myAlbums: Album[];
   filters: GridFilters;
+  groupBy?: 'date' | 'game';
   selectedIds: Set<string>;
   onChangeFilters: (next: GridFilters) => void;
   onToggleSelect: (id: string) => void;
@@ -53,6 +54,7 @@ export function MediaGrid({
   albums,
   myAlbums,
   filters,
+  groupBy = 'date',
   selectedIds,
   onChangeFilters,
   onToggleSelect,
@@ -74,7 +76,44 @@ export function MediaGrid({
   const [bulkBusy, setBulkBusy] = useState(false);
 
   const groups = useMemo(() => {
-    const map = new Map<string, { label: string; game: string; items: MediaItem[] }>();
+    if (groupBy === 'game') {
+      const UNKNOWN_GAME = 'Autre / Non détecté';
+      const map = new Map<
+        string,
+        { label: string; game: string; latestTs: number; isUnknown: boolean; items: MediaItem[] }
+      >();
+      for (const item of items) {
+        const raw = item.game_name?.trim() ?? '';
+        const isUnknown = !raw || raw.toLowerCase() === 'jeu inconnu';
+        const displayName = isUnknown ? UNKNOWN_GAME : raw;
+        const key = isUnknown ? '__unknown__' : displayName.toLowerCase();
+        const ts = Date.parse(item.created_at) || 0;
+        let grp = map.get(key);
+        if (!grp) {
+          grp = {
+            label: displayName,
+            game: '',
+            latestTs: ts,
+            isUnknown,
+            items: [],
+          };
+          map.set(key, grp);
+        } else if (ts > grp.latestTs) {
+          grp.latestTs = ts;
+        }
+        grp.items.push(item);
+      }
+      return Array.from(map.entries()).sort((a, b) => {
+        if (a[1].isUnknown !== b[1].isUnknown) return a[1].isUnknown ? 1 : -1;
+        if (b[1].latestTs !== a[1].latestTs) return b[1].latestTs - a[1].latestTs;
+        return a[1].label.localeCompare(b[1].label, 'fr');
+      });
+    }
+
+    const map = new Map<
+      string,
+      { label: string; game: string; latestTs: number; isUnknown: boolean; items: MediaItem[] }
+    >();
     for (const item of items) {
       const key = getDateGroupKey(item.created_at);
       let grp = map.get(key);
@@ -82,6 +121,8 @@ export function MediaGrid({
         grp = {
           label: formatDateSeparatorLabel(item.created_at),
           game: item.game_name,
+          latestTs: 0,
+          isUnknown: false,
           items: [],
         };
         map.set(key, grp);
@@ -89,7 +130,7 @@ export function MediaGrid({
       grp.items.push(item);
     }
     return Array.from(map.entries());
-  }, [items]);
+  }, [items, groupBy]);
 
   const selectedItems = useMemo(
     () => items.filter((it) => selectedIds.has(it.id)),
@@ -244,21 +285,33 @@ export function MediaGrid({
             </p>
           </div>
         ) : (
-          groups.map(([key, grp]) => (
+          groups.map(([key, grp], groupIdx) => (
             <section key={key} className="space-y-3">
-              {/* Horizontal Date Divider Line */}
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-2 shrink-0">
-                  <h2 className="text-xs font-semibold text-zinc-200">{grp.label}</h2>
-                  {grp.game && (
-                    <span className="text-[11px] text-zinc-500">• {grp.game}</span>
-                  )}
+              {/* Horizontal Section Header (by Game or by Date) */}
+              {groupBy === 'game' ? (
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Gamepad2 className="w-4 h-4 text-accent shrink-0" />
+                    <h2 className="text-sm font-semibold text-zinc-100 truncate">{grp.label}</h2>
+                    <span className="px-2 py-0.5 rounded-full bg-surface border border-border text-[11px] text-zinc-400 tabular-nums shrink-0">
+                      {grp.items.length} clip{grp.items.length > 1 ? 's' : ''}
+                    </span>
+                  </div>
                 </div>
-                <div className="h-px flex-1 bg-border" />
-                <span className="text-[11px] text-zinc-500 tabular-nums shrink-0">
-                  {grp.items.length}
-                </span>
-              </div>
+              ) : (
+                <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-2 shrink-0">
+                    <h2 className="text-xs font-semibold text-zinc-200">{grp.label}</h2>
+                    {grp.game && (
+                      <span className="text-[11px] text-zinc-500">• {grp.game}</span>
+                    )}
+                  </div>
+                  <div className="h-px flex-1 bg-border" />
+                  <span className="text-[11px] text-zinc-500 tabular-nums shrink-0">
+                    {grp.items.length}
+                  </span>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
                 {grp.items.map((item) => (
@@ -284,6 +337,10 @@ export function MediaGrid({
                   />
                 ))}
               </div>
+
+              {groupBy === 'game' && groupIdx < groups.length - 1 && (
+                <hr className="border-0 border-t border-border/90 pt-2" />
+              )}
             </section>
           ))
         )}

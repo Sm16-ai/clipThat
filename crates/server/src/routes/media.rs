@@ -241,7 +241,7 @@ pub async fn confirm_upload(
         ));
     }
 
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut thumb_rel: Option<String> = None;
 
     if let Some(b64) = &req.thumbnail_base64 {
@@ -487,7 +487,7 @@ pub async fn update_media(
     sqlx::query("UPDATE media_items SET title = ?, game_name = ?, updated_at = ? WHERE id = ?")
         .bind(new_title)
         .bind(new_game)
-        .bind(Utc::now().to_rfc3339())
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .bind(&media_id)
         .execute(&state.pool)
         .await?;
@@ -562,7 +562,7 @@ pub async fn toggle_favorite(
         sqlx::query("INSERT INTO favorites (user_id, media_id, created_at) VALUES (?, ?, ?)")
             .bind(&auth.profile.id)
             .bind(&media_id)
-            .bind(Utc::now().to_rfc3339())
+            .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
             .execute(&state.pool)
             .await?;
         Ok(Json(FavoriteToggleResponse { is_favorite: true }))
@@ -609,7 +609,7 @@ pub async fn assign_albums(
         .execute(&state.pool)
         .await?;
 
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     for aid in &req.album_ids {
         sqlx::query(
             "INSERT OR IGNORE INTO media_albums (media_id, album_id, added_at) VALUES (?, ?, ?)",

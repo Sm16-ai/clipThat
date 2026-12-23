@@ -175,7 +175,7 @@ pub async fn create_album(
     }
 
     let id = Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     sqlx::query(
         "INSERT INTO albums (id, owner_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
     )
@@ -231,7 +231,7 @@ pub async fn rename_album(
 
     sqlx::query("UPDATE albums SET name = ?, updated_at = ? WHERE id = ?")
         .bind(name)
-        .bind(Utc::now().to_rfc3339())
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .bind(&album_id)
         .execute(&state.pool)
         .await?;
@@ -310,7 +310,7 @@ pub async fn create_keyword(
 
     let id = Uuid::new_v4().to_string();
     let sort_order = max_order.unwrap_or(-1) + 1;
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     sqlx::query(
         "INSERT INTO user_keywords (id, owner_id, label, sort_order, created_at) VALUES (?, ?, ?, ?, ?)",

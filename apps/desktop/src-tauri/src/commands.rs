@@ -1,13 +1,13 @@
 use capture_engine::{
-    demux_audio_tracks, generate_clip_thumbnail, generate_filmstrip,
+    configure_rl_stats_api_ini, demux_audio_tracks, generate_clip_thumbnail, generate_filmstrip,
     list_audio_devices as engine_list_audio, play_feedback_sound, probe_media, run_edit_job,
-    CaptureManager, FeedbackSound,
+    CaptureManager, FeedbackSound, RlStatsClient,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
 use shared::{
     AudioDeviceInfo, CaptureStatus, DemuxedTracksInfo, EditJobSpec, LocalConfig, MediaType,
-    UploadQueueStatus,
+    RlApiConnectionState, RlApiSetupResult, UploadQueueStatus,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +28,7 @@ pub struct DesktopState {
     pub allow_exit: Arc<AtomicBool>,
     pub pending_update_check: Arc<AtomicBool>,
     pub capture: Arc<CaptureManager>,
+    pub rl_stats: Arc<RlStatsClient>,
     pub upload_queue: Arc<UploadQueue>,
     pub ffmpeg_path: String,
     pub ffprobe_path: String,
@@ -112,6 +113,18 @@ pub fn force_upload_queue_now(state: State<'_, DesktopState>) -> Result<(), Stri
 #[tauri::command]
 pub fn consume_pending_update_check(state: State<'_, DesktopState>) -> bool {
     state.pending_update_check.swap(false, Ordering::SeqCst)
+}
+
+#[tauri::command]
+pub async fn configure_rl_stats_api() -> Result<RlApiSetupResult, String> {
+    tokio::task::spawn_blocking(configure_rl_stats_api_ini)
+        .await
+        .map_err(|e| format!("Tâche configuration API Rocket League échouée: {e}"))?
+}
+
+#[tauri::command]
+pub fn get_rl_api_state(state: State<'_, DesktopState>) -> RlApiConnectionState {
+    state.rl_stats.state()
 }
 
 #[tauri::command]

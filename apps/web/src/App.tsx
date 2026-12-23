@@ -10,6 +10,7 @@ import {
   setDesktopConnection,
 } from './lib/api';
 import { appendKeywordToTitle } from './lib/keywords';
+import { getStoredTimeZone, setStoredTimeZone } from './lib/format';
 import { desktop, isTauri } from './lib/platform';
 import type {
   AppBootstrapResponse,
@@ -26,6 +27,7 @@ import { MediaGrid, type GridFilters } from './components/MediaGrid';
 import { MediaModal } from './components/MediaModal';
 import { SettingsPage, type UpdateCheckState } from './components/SettingsPage';
 import { TopBar } from './components/TopBar';
+import { UploadProgressBar } from './components/UploadProgressBar';
 
 interface NavSnapshot {
   section: MainSection;
@@ -56,6 +58,7 @@ export default function App() {
   const [captureStatus, setCaptureStatus] = useState<CaptureStatus | null>(null);
   const [uploadQueueStatus, setUploadQueueStatus] = useState<UploadQueueStatus | null>(null);
   const [appVersion, setAppVersion] = useState('');
+  const [timezone, setTimezone] = useState<string>(() => getStoredTimeZone());
 
   // Navigation & history
   const [history, setHistory] = useState<NavSnapshot[]>([
@@ -145,7 +148,13 @@ export default function App() {
             cfg = { ...cfg, server_url: DEFAULT_SERVER_URL };
             desktop.saveLocalConfig(cfg).catch(() => {});
           }
-          if (active && cfg) setLocalConfig(cfg);
+          if (active && cfg) {
+            setLocalConfig(cfg);
+            if (cfg.system?.timezone) {
+              setStoredTimeZone(cfg.system.timezone);
+              setTimezone(cfg.system.timezone);
+            }
+          }
           setDesktopConnection(normalizeReleaseServerUrl(cfg?.server_url), token);
           if (!token) {
             setInitializing(false);
@@ -259,16 +268,23 @@ export default function App() {
     }
   };
 
-  // Poll Desktop capture & upload queue status every 2s
+  // Poll Desktop capture & upload queue status every 2s + subscribe to live upload-progress events
   useEffect(() => {
     if (!isDesktop || !bootstrap) return;
+    let unlistenUpload: (() => void) | null = null;
+    desktop.onUploadProgress((st) => setUploadQueueStatus(st)).then((fn) => {
+      unlistenUpload = fn;
+    });
     const tick = () => {
       desktop.getCaptureStatus().then(setCaptureStatus).catch(() => {});
       desktop.getUploadQueueStatus().then(setUploadQueueStatus).catch(() => {});
     };
     tick();
     const id = window.setInterval(tick, 2000);
-    return () => window.clearInterval(id);
+    return () => {
+      window.clearInterval(id);
+      if (unlistenUpload) unlistenUpload();
+    };
   }, [isDesktop, bootstrap]);
 
   const handleForceUploadNow = useCallback(async () => {
@@ -535,9 +551,29 @@ export default function App() {
     await loadBootstrap();
   };
 
+  const handleChangeTimezone = useCallback(
+    (nextTz: string) => {
+      setStoredTimeZone(nextTz);
+      setTimezone(nextTz);
+      if (isDesktop && localConfig) {
+        const updated: LocalConfig = {
+          ...localConfig,
+          system: { ...localConfig.system, timezone: nextTz },
+        };
+        setLocalConfig(updated);
+        desktop.saveLocalConfig(updated).catch(() => {});
+      }
+    },
+    [isDesktop, localConfig],
+  );
+
   const handleSaveLocalConfig = async (cfg: LocalConfig) => {
     await desktop.saveLocalConfig(cfg);
     setLocalConfig(cfg);
+    if (cfg.system?.timezone) {
+      setStoredTimeZone(cfg.system.timezone);
+      setTimezone(cfg.system.timezone);
+    }
     desktop.getUploadQueueStatus().then(setUploadQueueStatus).catch(() => {});
   };
 
@@ -688,11 +724,14 @@ export default function App() {
             user={bootstrap.user}
             driveQuota={bootstrap.drive_quota}
             localConfig={localConfig}
+            rlApiState={uploadQueueStatus?.rl_api_state ?? 'not_detected'}
+            timezone={timezone}
             appVersion={appVersion}
             updateCheckState={updateCheckState}
             availableUpdate={availableUpdate}
             updatingApp={updatingApp}
             updatePercent={updatePercent}
+            onChangeTimezone={handleChangeTimezone}
             onCheckForUpdate={handleManualCheckForUpdate}
             onInstallUpdate={handleInstallUpdate}
             onSaveLocalConfig={handleSaveLocalConfig}
@@ -707,6 +746,7 @@ export default function App() {
           />
         ) : (
           <MediaGrid
+            key={timezone}
             items={visibleItems}
             loading={loadingItems}
             isOwner={!isOther}
@@ -717,6 +757,7 @@ export default function App() {
             albums={activeAlbums}
             myAlbums={bootstrap.my_albums}
             filters={filters}
+            groupBy={currentNav.view.kind === 'games' ? 'game' : 'date'}
             selectedIds={selectedIds}
             onChangeFilters={setFilters}
             onToggleSelect={handleToggleSelect}
@@ -743,6 +784,14 @@ export default function App() {
           />
         )}
       </div>
+
+      {/* Bottom Real-Time Upload Progress Bar (Desktop) */}
+      {isDesktop && uploadQueueStatus && uploadQueueStatus.pending_count > 0 && (
+        <UploadProgressBar
+          status={uploadQueueStatus}
+          onForceUploadNow={handleForceUploadNow}
+        />
+      )}
 
       {/* Mobile Bottom Navigation */}
       <nav className="md:hidden fixed bottom-0 left-0 right-0 h-14 bg-chrome border-t border-border grid grid-cols-4 z-30">
