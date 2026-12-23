@@ -7,7 +7,7 @@ COPY apps/web/ ./
 RUN npm run build
 
 # Stage 2: Build Rust Axum server (server + shared only, zero Windows/Tauri deps)
-FROM rust:1.86-bookworm AS server-builder
+FROM rust:1-bookworm AS server-builder
 WORKDIR /build
 COPY crates/shared ./crates/shared
 COPY crates/server ./crates/server
