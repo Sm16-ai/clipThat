@@ -13,15 +13,16 @@ use uuid::Uuid;
 
 use crate::editor::probe_media;
 use crate::encoder::{
-    build_ddagrab_ffmpeg_args, configure_hidden_command, detect_best_encoder,
-    detect_ddagrab_support, encoder_live_capture_args, encoder_name, live_capture_bitrate_plan,
-    resolution_scale_filter, BT709_COLOR_OUTPUT_ARGS, BT709_SETPARAMS_FILTER,
+    build_ddagrab_ffmpeg_args, configure_capture_command, detect_best_encoder,
+    detect_ddagrab_support, encoder_live_capture_args, encoder_name,
+    live_capture_bitrate_plan_for_profile, resolution_scale_filter, BT709_COLOR_OUTPUT_ARGS,
+    BT709_SETPARAMS_FILTER,
 };
 use crate::game_detect::{detect_active_game, find_process_pid_by_name, DetectedGame};
 use crate::hotkeys::{parse_vk, start_global_hotkeys, HotkeyAction, HotkeyBindings};
 use crate::ring_buffer::{
     encode_pcm_i16_to_wav, ts_chunk_contains_keyframe, AudioTrackRingBuffer, EncodedChunk,
-    VideoRingBuffer,
+    VideoRingBuffer, DEFAULT_VIDEO_RING_MAX_BYTES,
 };
 use crate::sounds::{play_feedback_sound, FeedbackSound};
 use crate::wasapi::{generate_clip_thumbnail, mux_multitrack_clip};
@@ -126,11 +127,17 @@ impl CaptureManager {
         initial_status.encoder_in_use =
             encoder_name(initial_config.video.encoder, &detected_encoder);
 
+        let max_bytes = if initial_config.performance.profile.is_eco() {
+            120 * 1024 * 1024
+        } else {
+            DEFAULT_VIDEO_RING_MAX_BYTES
+        };
+
         let mgr = Arc::new(Self {
             config: Arc::new(Mutex::new(initial_config)),
             status: Arc::new(Mutex::new(initial_status)),
             bindings: bindings.clone(),
-            video_rb: Arc::new(Mutex::new(VideoRingBuffer::new(max_secs))),
+            video_rb: Arc::new(Mutex::new(VideoRingBuffer::with_max_bytes(max_secs, max_bytes))),
             game_audio_rb: Arc::new(Mutex::new(AudioTrackRingBuffer::new(max_secs, 48_000, 2))),
             mic_audio_rb: Arc::new(Mutex::new(AudioTrackRingBuffer::new(max_secs, 48_000, 2))),
             discord_audio_rb: Arc::new(Mutex::new(AudioTrackRingBuffer::new(max_secs, 48_000, 2))),
@@ -182,13 +189,23 @@ impl CaptureManager {
                 || prev.audio.capture_game_audio != new_cfg.audio.capture_game_audio
                 || prev.audio.capture_mic_audio != new_cfg.audio.capture_mic_audio
                 || prev.audio.capture_discord_audio != new_cfg.audio.capture_discord_audio
+                || prev.performance.profile != new_cfg.performance.profile
         };
 
         let max_secs = new_cfg
             .capture
             .short_clip_secs
             .max(new_cfg.capture.long_clip_secs);
-        self.video_rb.lock().set_max_seconds(max_secs);
+        let max_bytes = if new_cfg.performance.profile.is_eco() {
+            120 * 1024 * 1024
+        } else {
+            DEFAULT_VIDEO_RING_MAX_BYTES
+        };
+        {
+            let mut vrb = self.video_rb.lock();
+            vrb.set_max_seconds(max_secs);
+            vrb.set_max_bytes(max_bytes);
+        }
         self.game_audio_rb.lock().set_max_seconds(max_secs);
         self.mic_audio_rb.lock().set_max_seconds(max_secs);
         self.discord_audio_rb.lock().set_max_seconds(max_secs);
@@ -224,6 +241,10 @@ impl CaptureManager {
 
     pub fn detected_encoder(&self) -> &str {
         &self.detected_encoder
+    }
+
+    pub fn active_game_name(&self) -> Option<String> {
+        self.active_game.lock().as_ref().map(|g| g.game_name.clone())
     }
 
     pub fn shutdown(&self) {
@@ -310,6 +331,8 @@ impl CaptureManager {
         let fps = cfg.video.fps.clamp(30, 120);
         let resolution = cfg.video.resolution;
         let user_bitrate = cfg.video.bitrate_kbps;
+        let perf_profile = cfg.performance.profile;
+        let low_priority = perf_profile.low_priority_ffmpeg();
 
         let video_rb = self.video_rb.clone();
         let latest_frame = self.latest_frame.clone();
@@ -379,10 +402,11 @@ impl CaptureManager {
                     resolution,
                     user_bitrate,
                     &enc,
+                    perf_profile,
                 );
 
                 let mut cmd = Command::new(&ffmpeg_path);
-                configure_hidden_command(&mut cmd);
+                configure_capture_command(&mut cmd, low_priority);
                 cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -480,6 +504,7 @@ impl CaptureManager {
                             resolution,
                             user_bitrate,
                             &enc,
+                            perf_profile,
                             video_rb.clone(),
                             stop_pacer.clone(),
                         ) {
@@ -842,11 +867,12 @@ fn spawn_rawvideo_fallback_encoder(
     resolution: shared::VideoResolution,
     user_bitrate_kbps: u32,
     enc: &str,
+    perf_profile: shared::PerformanceProfile,
     video_rb: Arc<Mutex<VideoRingBuffer>>,
     session_stop: Arc<AtomicBool>,
 ) -> Result<(ChildGuard, ChildStdin, Arc<AtomicBool>), String> {
     let (target_kbps, maxrate_kbps, bufsize_kbps, cq) =
-        live_capture_bitrate_plan(resolution, fps, user_bitrate_kbps);
+        live_capture_bitrate_plan_for_profile(resolution, fps, user_bitrate_kbps, perf_profile);
     let mut vf_parts = vec!["setpts=PTS-STARTPTS".to_string()];
     if let Some(scale) = resolution_scale_filter(resolution, src_w, src_h) {
         vf_parts.push(format!(
@@ -906,7 +932,7 @@ fn spawn_rawvideo_fallback_encoder(
     ]);
 
     let mut cmd = Command::new(ffmpeg_path);
-    configure_hidden_command(&mut cmd);
+    configure_capture_command(&mut cmd, perf_profile.low_priority_ffmpeg());
     cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

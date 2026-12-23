@@ -26,6 +26,7 @@ pub struct DesktopState {
     pub config: Arc<Mutex<LocalConfig>>,
     pub app_title: Arc<Mutex<String>>,
     pub allow_exit: Arc<AtomicBool>,
+    pub pending_update_check: Arc<AtomicBool>,
     pub capture: Arc<CaptureManager>,
     pub upload_queue: Arc<UploadQueue>,
     pub ffmpeg_path: String,
@@ -82,6 +83,7 @@ pub async fn save_local_config(
         .map_err(|e| format!("Config save task failed: {e}"))??;
     *state.config.lock() = config.clone();
     state.capture.update_config(config);
+    state.upload_queue.notify_config_changed();
     Ok(())
 }
 
@@ -99,6 +101,17 @@ pub fn get_capture_status(state: State<'_, DesktopState>) -> CaptureStatus {
 #[tauri::command]
 pub fn get_upload_queue_status(state: State<'_, DesktopState>) -> UploadQueueStatus {
     state.upload_queue.status()
+}
+
+#[tauri::command]
+pub fn force_upload_queue_now(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.upload_queue.force_send_now();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn consume_pending_update_check(state: State<'_, DesktopState>) -> bool {
+    state.pending_update_check.swap(false, Ordering::SeqCst)
 }
 
 #[tauri::command]

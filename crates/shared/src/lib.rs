@@ -59,6 +59,27 @@ mod tests {
         let parsed: LocalConfig = serde_json::from_str(&json).expect("deserialize LocalConfig");
         assert_eq!(parsed.capture.short_clip_secs, 30);
         assert_eq!(parsed.audio.discord_process_name, "Discord.exe");
+        assert_eq!(parsed.performance.profile, PerformanceProfile::Balanced);
+        assert!(!parsed.performance.pause_uploads_while_gaming);
+
+        // Backward compatibility: legacy config.json without `performance` field
+        let legacy_json = r#"{"server_url":"https://sm16.fun"}"#;
+        let legacy: LocalConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy LocalConfig");
+        assert_eq!(legacy.performance.profile, PerformanceProfile::Balanced);
+        assert!(!legacy.performance.pause_uploads_while_gaming);
+        assert_eq!(
+            PerformanceProfile::Eco.upload_rate_limit_bytes_per_sec(),
+            Some(250 * 1024)
+        );
+        assert_eq!(
+            PerformanceProfile::Balanced.upload_rate_limit_bytes_per_sec(),
+            Some(1024 * 1024)
+        );
+        assert_eq!(
+            PerformanceProfile::Max.upload_rate_limit_bytes_per_sec(),
+            None
+        );
     }
 
     #[test]

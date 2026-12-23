@@ -43,6 +43,11 @@ impl VideoRingBuffer {
         self.evict_old();
     }
 
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(1024);
+        self.evict_old();
+    }
+
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.total_bytes = 0;

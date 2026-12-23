@@ -1,4 +1,4 @@
-use shared::{VideoEncoderChoice, VideoResolution};
+use shared::{PerformanceProfile, VideoEncoderChoice, VideoResolution};
 use std::process::Command;
 
 #[cfg(windows)]
@@ -6,6 +6,9 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 /// Explicit BT.709 TV-range VUI metadata flags for H.264/HEVC output streams.
 pub const BT709_COLOR_OUTPUT_ARGS: &[&str] = &[
@@ -33,15 +36,24 @@ pub fn bt709_vui_bsf(encoder: &str) -> Option<&'static str> {
     }
 }
 
-pub fn configure_hidden_command(cmd: &mut Command) {
+pub fn configure_capture_command(cmd: &mut Command, low_priority: bool) {
     #[cfg(windows)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let flags = if low_priority {
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        } else {
+            CREATE_NO_WINDOW
+        };
+        cmd.creation_flags(flags);
     }
     #[cfg(not(windows))]
     {
-        let _ = cmd;
+        let _ = (cmd, low_priority);
     }
+}
+
+pub fn configure_hidden_command(cmd: &mut Command) {
+    configure_capture_command(cmd, false);
 }
 
 pub fn resolution_scale_filter(
@@ -261,6 +273,46 @@ pub fn live_capture_bitrate_plan(
     (target, maxrate, bufsize, cq)
 }
 
+/// Profile-aware live capture bitrate plan:
+/// - `Eco`: uses a lighter bitrate & CQ 24-25 so clips stay small on slow uplinks / small SSDs.
+/// - `Balanced` / `Max`: delegates to the full-quality `live_capture_bitrate_plan`.
+pub fn live_capture_bitrate_plan_for_profile(
+    res: VideoResolution,
+    fps: u32,
+    user_bitrate_kbps: u32,
+    profile: PerformanceProfile,
+) -> (u32, u32, u32, u32) {
+    if !profile.is_eco() {
+        return live_capture_bitrate_plan(res, fps, user_bitrate_kbps);
+    }
+    let high_fps = fps > 60;
+    let (eco_cap_kbps, maxrate, bufsize, cq) = match res {
+        VideoResolution::Native | VideoResolution::P1440 => {
+            if high_fps {
+                (13_000, 18_000, 26_000, 24)
+            } else {
+                (10_000, 14_000, 20_000, 24)
+            }
+        }
+        VideoResolution::P1080 => {
+            if high_fps {
+                (9_500, 13_000, 19_000, 24)
+            } else {
+                (7_500, 10_500, 15_000, 24)
+            }
+        }
+        VideoResolution::P720 => {
+            if high_fps {
+                (5_500, 8_000, 11_000, 25)
+            } else {
+                (4_000, 6_000, 8_000, 25)
+            }
+        }
+    };
+    let target = user_bitrate_kbps.min(eco_cap_kbps).clamp(2_000, eco_cap_kbps);
+    (target, maxrate, bufsize, cq)
+}
+
 /// Lightweight real-time in-game encoder arguments: keeps `h264_nvenc` strictly on the dedicated
 /// Video Encode engine with ZERO CUDA / 3D shader load (`-preset p2 -multipass disabled -rc-lookahead 0
 /// -spatial-aq 0 -temporal-aq 0`).
@@ -373,10 +425,11 @@ pub fn build_ddagrab_ffmpeg_args(
     resolution: VideoResolution,
     user_bitrate_kbps: u32,
     encoder: &str,
+    profile: PerformanceProfile,
 ) -> Vec<String> {
     let fps = fps.clamp(30, 120);
     let (target_kbps, maxrate_kbps, bufsize_kbps, cq) =
-        live_capture_bitrate_plan(resolution, fps, user_bitrate_kbps);
+        live_capture_bitrate_plan_for_profile(resolution, fps, user_bitrate_kbps, profile);
 
     let mut dda_opts = vec![
         format!("output_idx={output_idx}"),
@@ -617,6 +670,7 @@ mod tests {
             VideoResolution::Native,
             16_000,
             "h264_nvenc",
+            PerformanceProfile::Max,
         );
         assert!(dda_source.iter().any(|a| {
             a == "ddagrab=output_idx=0:output_fmt=8bit:framerate=60:draw_mouse=1:dup_frames=1"
@@ -639,6 +693,7 @@ mod tests {
             VideoResolution::P1440,
             16_000,
             "h264_nvenc",
+            PerformanceProfile::Balanced,
         );
         assert!(dda_1440.iter().any(|a| {
             a == "ddagrab=output_idx=1:output_fmt=8bit:framerate=60:draw_mouse=1:dup_frames=1"
@@ -654,10 +709,22 @@ mod tests {
             VideoResolution::P1080,
             12_000,
             "h264_nvenc",
+            PerformanceProfile::Balanced,
         );
         assert!(dda_1080.contains(&"-vf".to_string()));
         assert!(dda_1080
             .iter()
             .any(|a| a.contains("scale=-2:1080") && a.contains("in_range=full:out_range=tv:out_color_matrix=bt709")));
+
+        // Eco profile produces lighter bitrate & CQ 24 to reduce disk & upload footprint
+        let (eco_target, eco_max, _, eco_cq) = live_capture_bitrate_plan_for_profile(
+            VideoResolution::P1440,
+            60,
+            18_000,
+            PerformanceProfile::Eco,
+        );
+        assert_eq!(eco_target, 10_000);
+        assert_eq!(eco_max, 14_000);
+        assert_eq!(eco_cq, 24);
     }
 }

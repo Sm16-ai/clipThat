@@ -23,8 +23,11 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+futures-util = "0.3"
+bytes = "1"
 parking_lot = "0.12"
 directories = "5"
 base64 = "0.22"

@@ -1,15 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import {
   Cloud,
+  Download,
+  Gauge,
   KeyRound,
   LogOut,
   Monitor,
+  RefreshCw,
   Save,
   Volume2,
   Keyboard,
   Mic,
   Cpu,
 } from 'lucide-react';
+import type { Update } from '@tauri-apps/plugin-updater';
 import { api } from '../lib/api';
 import { formatBytes } from '../lib/format';
 import { desktop, isTauri } from '../lib/platform';
@@ -17,24 +21,81 @@ import type {
   AudioDeviceInfo,
   DriveQuota,
   LocalConfig,
+  PerformanceProfile,
   ScreenshotFormat,
   UserProfile,
   VideoEncoderChoice,
   VideoResolution,
 } from '../types/api';
 
+export interface UpdateCheckState {
+  status: 'idle' | 'checking' | 'up-to-date' | 'available' | 'error';
+  message?: string;
+}
+
 interface SettingsPageProps {
   user: UserProfile;
   driveQuota: DriveQuota;
   localConfig: LocalConfig | null;
+  appVersion: string;
+  updateCheckState: UpdateCheckState;
+  availableUpdate: Update | null;
+  updatingApp: boolean;
+  updatePercent: number | null;
+  onCheckForUpdate: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
   onSaveLocalConfig: (cfg: LocalConfig) => Promise<void>;
   onLogout: () => Promise<void>;
 }
+
+const PERFORMANCE_PRESETS: Array<{
+  id: PerformanceProfile;
+  level: string;
+  title: string;
+  subtitle: string;
+  details: string;
+  defaultPauseInGame: boolean;
+}> = [
+  {
+    id: 'eco',
+    level: 'Niveau 1',
+    title: 'Éco',
+    subtitle: 'Co faible & petit SSD',
+    details:
+      'Pause auto en jeu, upload bridé à ~250 Ko/s (~2 Mbps), FFmpeg priorité basse, bitrate & buffer allégés.',
+    defaultPauseInGame: true,
+  },
+  {
+    id: 'balanced',
+    level: 'Niveau 2',
+    title: 'Équilibré',
+    subtitle: 'Ping stable en jeu',
+    details:
+      'Upload en jeu bridé à ~1 Mo/s (~8 Mbps), FFmpeg priorité basse, qualité vidéo standard.',
+    defaultPauseInGame: false,
+  },
+  {
+    id: 'max',
+    level: 'Niveau 3',
+    title: 'Max',
+    subtitle: 'Fibre & NVMe',
+    details:
+      'Upload immédiat sans limite de débit, performances et qualité maximales.',
+    defaultPauseInGame: false,
+  },
+];
 
 export function SettingsPage({
   user,
   driveQuota,
   localConfig,
+  appVersion,
+  updateCheckState,
+  availableUpdate,
+  updatingApp,
+  updatePercent,
+  onCheckForUpdate,
+  onInstallUpdate,
   onSaveLocalConfig,
   onLogout,
 }: SettingsPageProps) {
@@ -184,6 +245,147 @@ export function SettingsPage({
       {/* Desktop-Only Local Settings */}
       {isDesktop && cfg && (
         <form onSubmit={handleSaveDesktopConfig} className="space-y-5">
+          {/* Performance Réseau & Disque (Local to this PC) */}
+          <section className="bg-surface border border-border rounded-lg p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Gauge className="w-4 h-4 text-zinc-400" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                  Performance Réseau &amp; Disque (Local à ce PC)
+                </h2>
+              </div>
+              <span className="text-[10px] text-zinc-500">Non synchronisé entre PC</span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {PERFORMANCE_PRESETS.map((preset) => {
+                const active = (cfg.performance?.profile ?? 'balanced') === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      setCfg({
+                        ...cfg,
+                        performance: {
+                          profile: preset.id,
+                          pause_uploads_while_gaming: preset.defaultPauseInGame,
+                        },
+                      })
+                    }
+                    className={`text-left p-3 rounded-lg border transition-colors space-y-1 ${
+                      active
+                        ? 'bg-accent-subtle border-accent text-zinc-100'
+                        : 'bg-canvas border-border text-zinc-300 hover:bg-surface-hover'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-semibold">
+                        {preset.level} — {preset.title}
+                      </span>
+                      {active && (
+                        <span className="w-2 h-2 rounded-full bg-accent shrink-0" />
+                      )}
+                    </div>
+                    <div className="text-[11px] font-medium text-zinc-400">
+                      {preset.subtitle}
+                    </div>
+                    <p className="text-[11px] text-zinc-500 leading-snug pt-0.5">
+                      {preset.details}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={cfg.performance?.pause_uploads_while_gaming ?? false}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    performance: {
+                      profile: cfg.performance?.profile ?? 'balanced',
+                      pause_uploads_while_gaming: e.target.checked,
+                    },
+                  })
+                }
+                className="accent-[var(--accent)]"
+              />
+              Mettre les uploads en pause pendant un jeu (reprise automatique à la fermeture)
+            </label>
+          </section>
+
+          {/* Mises à jour Desktop */}
+          <section className="bg-surface border border-border rounded-lg p-4 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Download className="w-4 h-4 text-zinc-400" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                  Mises à jour de l&apos;application
+                </h2>
+              </div>
+              {appVersion && (
+                <span className="text-[11px] text-zinc-400 tabular-nums">v{appVersion}</span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs text-zinc-400 min-w-0">
+                {updateCheckState.status === 'checking' && (
+                  <span className="text-zinc-300">Recherche en cours…</span>
+                )}
+                {updateCheckState.status === 'up-to-date' && (
+                  <span className="text-emerald-400">
+                    {updateCheckState.message ??
+                      `ClipThat est à jour${appVersion ? ` (v${appVersion})` : ''}`}
+                  </span>
+                )}
+                {updateCheckState.status === 'available' && availableUpdate && (
+                  <span className="text-accent font-medium">
+                    Nouvelle version v{availableUpdate.version} disponible !
+                  </span>
+                )}
+                {updateCheckState.status === 'error' && (
+                  <span className="text-red-400">{updateCheckState.message}</span>
+                )}
+                {updateCheckState.status === 'idle' && (
+                  <span>Vérification automatique au lancement et manuelle à la demande.</span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {availableUpdate && (
+                  <button
+                    type="button"
+                    disabled={updatingApp}
+                    onClick={() => onInstallUpdate()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-accent hover:bg-accent-hover disabled:opacity-60 text-xs font-semibold text-white"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {updatingApp
+                      ? updatePercent !== null && updatePercent < 100
+                        ? `Téléchargement ${updatePercent}%...`
+                        : 'Installation...'
+                      : `Installer v${availableUpdate.version}`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={updateCheckState.status === 'checking' || updatingApp}
+                  onClick={() => onCheckForUpdate()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-chrome hover:bg-surface-hover disabled:opacity-50 border border-border text-xs font-medium text-zinc-200"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${updateCheckState.status === 'checking' ? 'animate-spin' : ''}`}
+                  />
+                  Rechercher des mises à jour
+                </button>
+              </div>
+            </div>
+          </section>
+
           {/* Server URL & System */}
           <section className="bg-surface border border-border rounded-lg p-4 space-y-3">
             <div className="flex items-center gap-2">

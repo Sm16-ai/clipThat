@@ -1,6 +1,8 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use capture_engine::CapturedArtifact;
+use bytes::Bytes;
+use capture_engine::{CaptureManager, CapturedArtifact};
+use futures_util::stream;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use shared::{
@@ -10,11 +12,15 @@ use shared::{
 use std::collections::VecDeque;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Notify;
 
 use crate::credentials::get_session_token;
+
+const PAUSED_FOR_GAME_SENTINEL: &str = "__PAUSED_FOR_GAME__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingUploadItem {
@@ -49,8 +55,12 @@ fn queue_file_path() -> PathBuf {
 pub struct UploadQueue {
     items: Mutex<VecDeque<PendingUploadItem>>,
     active_title: Mutex<Option<String>>,
+    active_progress_pct: Mutex<Option<u8>>,
     last_error: Mutex<Option<String>>,
+    paused_for_game: AtomicBool,
+    force_send_once: AtomicBool,
     config: Arc<Mutex<LocalConfig>>,
+    capture: Arc<CaptureManager>,
     notify: Notify,
     http: reqwest::Client,
 }
@@ -58,6 +68,7 @@ pub struct UploadQueue {
 impl UploadQueue {
     pub fn new(
         config: Arc<Mutex<LocalConfig>>,
+        capture: Arc<CaptureManager>,
         runtime_handle: tokio::runtime::Handle,
     ) -> Arc<Self> {
         let mut initial = VecDeque::new();
@@ -74,8 +85,12 @@ impl UploadQueue {
         let q = Arc::new(Self {
             items: Mutex::new(initial),
             active_title: Mutex::new(None),
+            active_progress_pct: Mutex::new(None),
             last_error: Mutex::new(None),
+            paused_for_game: AtomicBool::new(false),
+            force_send_once: AtomicBool::new(false),
             config,
+            capture,
             notify: Notify::new(),
             http: reqwest::Client::builder()
                 .user_agent("ClipThat-Desktop/0.1")
@@ -121,11 +136,34 @@ impl UploadQueue {
         self.notify.notify_one();
     }
 
+    pub fn notify_config_changed(&self) {
+        self.notify.notify_one();
+    }
+
+    pub fn force_send_now(&self) {
+        self.force_send_once.store(true, Ordering::SeqCst);
+        self.paused_for_game.store(false, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    fn should_pause_for_game(&self) -> bool {
+        if self.force_send_once.load(Ordering::SeqCst) {
+            return false;
+        }
+        let pause_enabled = self.config.lock().performance.pause_uploads_while_gaming;
+        pause_enabled && self.capture.active_game_name().is_some()
+    }
+
     pub fn status(&self) -> UploadQueueStatus {
+        let rate_limit_kbps = self.config.lock().performance.profile.upload_rate_limit_kbps();
         UploadQueueStatus {
             pending_count: self.items.lock().len(),
             active_upload_title: self.active_title.lock().clone(),
             last_error: self.last_error.lock().clone(),
+            paused_for_game: self.paused_for_game.load(Ordering::SeqCst),
+            active_game_name: self.capture.active_game_name(),
+            active_progress_percent: *self.active_progress_pct.lock(),
+            rate_limit_kbps,
         }
     }
 
@@ -142,7 +180,10 @@ impl UploadQueue {
         loop {
             let next = self.items.lock().front().cloned();
             let Some(mut item) = next else {
+                self.force_send_once.store(false, Ordering::SeqCst);
+                self.paused_for_game.store(false, Ordering::SeqCst);
                 *self.active_title.lock() = None;
+                *self.active_progress_pct.lock() = None;
                 self.notify.notified().await;
                 continue;
             };
@@ -154,11 +195,26 @@ impl UploadQueue {
                 continue;
             }
 
+            if self.should_pause_for_game() {
+                self.paused_for_game.store(true, Ordering::SeqCst);
+                *self.active_title.lock() = None;
+                *self.active_progress_pct.lock() = None;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                    _ = self.notify.notified() => {}
+                }
+                continue;
+            }
+
+            self.paused_for_game.store(false, Ordering::SeqCst);
             *self.active_title.lock() = Some(item.title.clone());
+            *self.active_progress_pct.lock() = Some(0);
+
             match self.process_item(&mut item).await {
                 Ok(()) => {
                     backoff_secs = 5;
                     *self.last_error.lock() = None;
+                    *self.active_progress_pct.lock() = Some(100);
                     // Immediately delete local temporary files upon server 200 OK confirmation!
                     let _ = std::fs::remove_file(&item.temp_file_path);
                     if let Some(ref tp) = item.temp_thumbnail_path {
@@ -169,9 +225,27 @@ impl UploadQueue {
                     self.persist_locked(&list);
                     tracing::info!("Uploaded & purged temp media: {}", item.title);
                 }
+                Err(err) if err == PAUSED_FOR_GAME_SENTINEL => {
+                    self.paused_for_game.store(true, Ordering::SeqCst);
+                    *self.active_title.lock() = None;
+                    *self.active_progress_pct.lock() = None;
+                    // Persist resumable URL so upload resumes from exact byte offset once game closes
+                    {
+                        let mut list = self.items.lock();
+                        if let Some(front) = list.front_mut() {
+                            *front = item;
+                        }
+                        self.persist_locked(&list);
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                        _ = self.notify.notified() => {}
+                    }
+                }
                 Err(err) => {
                     tracing::warn!("Upload failed (retrying in {}s): {}", backoff_secs, err);
                     *self.last_error.lock() = Some(err);
+                    *self.active_progress_pct.lock() = None;
                     // Persist updated resumable URL if we got one
                     {
                         let mut list = self.items.lock();
@@ -181,7 +255,7 @@ impl UploadQueue {
                         self.persist_locked(&list);
                     }
                     tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {}
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                         _ = self.notify.notified() => {}
                     }
                     backoff_secs = (backoff_secs * 2).min(60);
@@ -253,7 +327,7 @@ impl UploadQueue {
             item.assigned_drive_file_id = init_resp.drive_file_id;
         }
 
-        // Step 2: Stream file directly from disk in 4 MiB chunks to Google Drive resumable URL
+        // Step 2: Stream file from disk in profile-calibrated chunks (with micro-slice throttling when enabled)
         let upload_url = item.resumable_url.clone().unwrap();
         let drive_file_id = self
             .upload_to_drive_resumable(
@@ -328,7 +402,7 @@ impl UploadQueue {
             return Err("Fichier vide".to_string());
         }
 
-        // Probe current uploaded offset if resuming after a disconnect
+        // Probe current uploaded offset if resuming after a disconnect or game pause
         let mut offset = 0usize;
         if let Ok(probe) = self
             .http
@@ -354,7 +428,6 @@ impl UploadQueue {
             }
         }
 
-        // Stream directly from disk in 4 MiB chunks (multiple of 256 KiB as required by Google Drive API)
         let mut file = tokio::fs::File::open(file_path)
             .await
             .map_err(|e| format!("Ouverture fichier temporaire échouée: {e}"))?;
@@ -364,9 +437,26 @@ impl UploadQueue {
                 .map_err(|e| format!("Seek fichier temporaire échoué: {e}"))?;
         }
 
-        const CHUNK_SIZE: usize = 4 * 1024 * 1024;
         while offset < total {
-            let chunk_len = (total - offset).min(CHUNK_SIZE);
+            if self.should_pause_for_game() {
+                return Err(PAUSED_FOR_GAME_SENTINEL.to_string());
+            }
+
+            let rate_limit_bps = self
+                .config
+                .lock()
+                .performance
+                .profile
+                .upload_rate_limit_bytes_per_sec();
+
+            // Google Drive resumable chunks MUST be multiples of 256 KiB (except the final chunk).
+            let chunk_size: usize = match rate_limit_bps {
+                Some(bps) if bps <= 300 * 1024 => 256 * 1024, // Eco (~250 KiB/s)
+                Some(_) => 512 * 1024,                        // Balanced (~1 MiB/s)
+                None => 4 * 1024 * 1024,                      // Max (unlimited)
+            };
+
+            let chunk_len = (total - offset).min(chunk_size);
             let mut chunk = vec![0u8; chunk_len];
             file.read_exact(&mut chunk)
                 .await
@@ -374,12 +464,40 @@ impl UploadQueue {
             let end = offset + chunk_len;
             let content_range = format!("bytes {}-{}/{}", offset, end - 1, total);
 
+            let pct = ((offset as u128 * 100) / (total as u128)).min(99) as u8;
+            *self.active_progress_pct.lock() = Some(pct);
+
+            let body = if let Some(bps) = rate_limit_bps {
+                let slice_size: usize = if bps <= 300 * 1024 {
+                    16 * 1024
+                } else {
+                    32 * 1024
+                };
+                let bytes = Bytes::from(chunk);
+                let throttled_stream = stream::unfold((bytes, 0usize), move |(buf, pos)| async move {
+                    if pos >= buf.len() {
+                        return None;
+                    }
+                    let next_end = (pos + slice_size).min(buf.len());
+                    let piece = buf.slice(pos..next_end);
+                    let delay_ms = ((piece.len() as u64 * 1000) / bps.max(1)).max(1);
+                    if pos > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    Some((Ok::<Bytes, std::io::Error>(piece), (buf, next_end)))
+                });
+                reqwest::Body::wrap_stream(throttled_stream)
+            } else {
+                reqwest::Body::from(chunk)
+            };
+
             let resp = self
                 .http
                 .put(upload_url)
                 .header("Content-Type", mime_type)
+                .header("Content-Length", chunk_len.to_string())
                 .header("Content-Range", content_range)
-                .body(chunk)
+                .body(body)
                 .send()
                 .await
                 .map_err(|e| format!("Envoi chunk Google Drive échoué: {e}"))?;
@@ -387,6 +505,8 @@ impl UploadQueue {
             let status = resp.status().as_u16();
             if status == 308 {
                 offset = end;
+                let next_pct = ((offset as u128 * 100) / (total as u128)).min(99) as u8;
+                *self.active_progress_pct.lock() = Some(next_pct);
                 continue;
             }
             if status == 200 || status == 201 {

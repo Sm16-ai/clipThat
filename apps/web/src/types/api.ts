@@ -121,6 +121,7 @@ export interface AppBootstrapResponse {
 export type VideoResolution = 'p720' | 'p1080' | 'p1440' | 'native';
 export type VideoEncoderChoice = 'auto' | 'nvenc' | 'amf' | 'qsv' | 'x264';
 export type ScreenshotFormat = 'png' | 'webp';
+export type PerformanceProfile = 'eco' | 'balanced' | 'max';
 
 export interface LocalConfig {
   server_url: string;
@@ -155,6 +156,10 @@ export interface LocalConfig {
     auto_start_windows: boolean;
     minimize_to_tray_on_close: boolean;
   };
+  performance: {
+    profile: PerformanceProfile;
+    pause_uploads_while_gaming: boolean;
+  };
 }
 
 export interface CaptureStatus {
@@ -171,6 +176,10 @@ export interface UploadQueueStatus {
   pending_count: number;
   active_upload_title: string | null;
   last_error: string | null;
+  paused_for_game: boolean;
+  active_game_name: string | null;
+  active_progress_percent: number | null;
+  rate_limit_kbps: number | null;
 }
 
 export interface AudioDeviceInfo {

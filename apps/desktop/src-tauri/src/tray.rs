@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::Color;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use crate::commands::DesktopState;
 
@@ -67,14 +67,23 @@ pub fn setup_system_tray(
     app_title: Arc<Mutex<String>>,
     config: Arc<Mutex<LocalConfig>>,
     allow_exit: Arc<AtomicBool>,
+    pending_update_check: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let open_item = MenuItem::with_id(app, "open", "Ouvrir Clip That", true, None::<&str>)?;
+    let update_item = MenuItem::with_id(
+        app,
+        "check-updates",
+        "Rechercher des mises à jour",
+        true,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, "quit", "Quitter complètement", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&open_item, &update_item, &quit_item])?;
 
     let title_for_menu = app_title.clone();
     let cfg_for_menu = config.clone();
     let exit_for_menu = allow_exit.clone();
+    let upd_for_menu = pending_update_check.clone();
     let title_for_click = app_title.clone();
     let cfg_for_click = config.clone();
     let exit_for_click = allow_exit.clone();
@@ -91,6 +100,22 @@ pub fn setup_system_tray(
                     cfg_for_menu.clone(),
                     exit_for_menu.clone(),
                 );
+            }
+            "check-updates" => {
+                let had_window = app_handle.get_webview_window("main").is_some();
+                if !had_window {
+                    upd_for_menu.store(true, Ordering::SeqCst);
+                }
+                let title = title_for_menu.lock().clone();
+                let _ = open_or_recreate_main_window(
+                    app_handle,
+                    &title,
+                    cfg_for_menu.clone(),
+                    exit_for_menu.clone(),
+                );
+                if had_window {
+                    let _ = app_handle.emit("tray-check-updates", ());
+                }
             }
             "quit" => {
                 exit_for_menu.store(true, Ordering::SeqCst);

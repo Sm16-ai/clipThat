@@ -1,3 +1,4 @@
+import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { relaunch } from '@tauri-apps/plugin-process';
@@ -60,6 +61,30 @@ export const desktop = {
   async getUploadQueueStatus(): Promise<UploadQueueStatus | null> {
     if (!isTauri()) return null;
     return await invoke<UploadQueueStatus>('get_upload_queue_status');
+  },
+
+  async forceUploadQueueNow(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('force_upload_queue_now');
+  },
+
+  async consumePendingUpdateCheck(): Promise<boolean> {
+    if (!isTauri()) return false;
+    return await invoke<boolean>('consume_pending_update_check');
+  },
+
+  async getAppVersion(): Promise<string> {
+    if (!isTauri()) return '';
+    try {
+      return await getVersion();
+    } catch {
+      return '';
+    }
+  },
+
+  async onTrayCheckUpdate(cb: () => void): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return await listen('tray-check-updates', () => cb());
   },
 
   async testFeedbackSound(kind: 'short' | 'long' | 'screenshot' | 'error'): Promise<void> {
@@ -133,6 +158,14 @@ export const desktop = {
     } catch {
       return null;
     }
+  },
+
+  async checkForUpdateManual(): Promise<Update | null> {
+    if (!isTauri()) return null;
+    if (import.meta.env.DEV) {
+      throw new Error('Mode développement : vérification disponible uniquement sur une version installée.');
+    }
+    return await check();
   },
 
   async relaunchApp(): Promise<void> {

@@ -60,4 +60,12 @@ pub struct UploadQueueStatus {
     pub pending_count: usize,
     pub active_upload_title: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub paused_for_game: bool,
+    #[serde(default)]
+    pub active_game_name: Option<String>,
+    #[serde(default)]
+    pub active_progress_percent: Option<u8>,
+    #[serde(default)]
+    pub rate_limit_kbps: Option<u32>,
 }

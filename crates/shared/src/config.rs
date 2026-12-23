@@ -114,6 +114,70 @@ impl Default for FeedbackConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PerformanceProfile {
+    Eco,
+    Balanced,
+    Max,
+}
+
+impl Default for PerformanceProfile {
+    fn default() -> Self {
+        PerformanceProfile::Balanced
+    }
+}
+
+impl PerformanceProfile {
+    /// Maximum upload throughput in bytes/sec (`None` = unlimited).
+    pub fn upload_rate_limit_bytes_per_sec(self) -> Option<u64> {
+        match self {
+            PerformanceProfile::Eco => Some(250 * 1024),      // ~250 KiB/s (~2 Mbps)
+            PerformanceProfile::Balanced => Some(1024 * 1024), // ~1 MiB/s (~8 Mbps)
+            PerformanceProfile::Max => None,
+        }
+    }
+
+    /// Maximum upload throughput in KiB/s for UI display (`None` = unlimited).
+    pub fn upload_rate_limit_kbps(self) -> Option<u32> {
+        match self {
+            PerformanceProfile::Eco => Some(250),
+            PerformanceProfile::Balanced => Some(1024),
+            PerformanceProfile::Max => None,
+        }
+    }
+
+    /// Whether FFmpeg capture/muxing processes should run at Windows `BELOW_NORMAL_PRIORITY_CLASS`.
+    pub fn low_priority_ffmpeg(self) -> bool {
+        matches!(self, PerformanceProfile::Eco | PerformanceProfile::Balanced)
+    }
+
+    pub fn is_eco(self) -> bool {
+        matches!(self, PerformanceProfile::Eco)
+    }
+
+    pub fn default_pause_while_gaming(self) -> bool {
+        matches!(self, PerformanceProfile::Eco)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PerformanceConfig {
+    #[serde(default)]
+    pub profile: PerformanceProfile,
+    #[serde(default)]
+    pub pause_uploads_while_gaming: bool,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            profile: PerformanceProfile::Balanced,
+            pause_uploads_while_gaming: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemConfig {
     pub auto_start_windows: bool,
@@ -144,6 +208,8 @@ pub struct LocalConfig {
     pub feedback: FeedbackConfig,
     #[serde(default)]
     pub system: SystemConfig,
+    #[serde(default)]
+    pub performance: PerformanceConfig,
 }
 
 pub fn default_server_url() -> &'static str {
@@ -174,6 +240,7 @@ impl Default for LocalConfig {
             capture: CaptureHotkeysConfig::default(),
             feedback: FeedbackConfig::default(),
             system: SystemConfig::default(),
+            performance: PerformanceConfig::default(),
         }
     }
 }

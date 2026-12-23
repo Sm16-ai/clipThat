@@ -16,6 +16,7 @@ import type {
   CaptureStatus,
   LocalConfig,
   MediaItem,
+  UploadQueueStatus,
 } from './types/api';
 import { IconRail, type MainSection } from './components/IconRail';
 import { KeywordsManager } from './components/KeywordsManager';
@@ -23,7 +24,7 @@ import { LibrarySidebar, type SidebarView } from './components/LibrarySidebar';
 import { LoginScreen } from './components/LoginScreen';
 import { MediaGrid, type GridFilters } from './components/MediaGrid';
 import { MediaModal } from './components/MediaModal';
-import { SettingsPage } from './components/SettingsPage';
+import { SettingsPage, type UpdateCheckState } from './components/SettingsPage';
 import { TopBar } from './components/TopBar';
 
 interface NavSnapshot {
@@ -53,6 +54,8 @@ export default function App() {
   const [bootstrap, setBootstrap] = useState<AppBootstrapResponse | null>(null);
   const [localConfig, setLocalConfig] = useState<LocalConfig | null>(null);
   const [captureStatus, setCaptureStatus] = useState<CaptureStatus | null>(null);
+  const [uploadQueueStatus, setUploadQueueStatus] = useState<UploadQueueStatus | null>(null);
+  const [appVersion, setAppVersion] = useState('');
 
   // Navigation & history
   const [history, setHistory] = useState<NavSnapshot[]>([
@@ -74,12 +77,13 @@ export default function App() {
     initialTab: 'details' | 'editor';
   } | null>(null);
 
-  // Silent Tauri updater state (release desktop only)
+  // Silent + on-demand Tauri updater state
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updatingApp, setUpdatingApp] = useState(false);
   const [updatePercent, setUpdatePercent] = useState<number | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateCheckState, setUpdateCheckState] = useState<UpdateCheckState>({ status: 'idle' });
 
   const showNotice = useCallback((msg: string) => {
     setToast(msg);
@@ -160,22 +164,71 @@ export default function App() {
     };
   }, [isDesktop, loadBootstrap]);
 
-  // Silent background check for updates on launch (release Desktop only, never blocks UI)
+  // Load current Desktop app version + silent background update check on launch
   useEffect(() => {
-    if (!isDesktop || import.meta.env.DEV) return;
+    if (!isDesktop) return;
     let active = true;
-    desktop
-      .checkForUpdate()
-      .then((upd) => {
-        if (active && upd) {
-          setAvailableUpdate(upd);
-        }
-      })
-      .catch(() => {});
+    desktop.getAppVersion().then((v) => {
+      if (active && v) setAppVersion(v);
+    });
+    if (!import.meta.env.DEV) {
+      desktop
+        .checkForUpdate()
+        .then((upd) => {
+          if (active && upd) {
+            setAvailableUpdate(upd);
+            setUpdateCheckState({ status: 'available' });
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       active = false;
     };
   }, [isDesktop]);
+
+  const handleManualCheckForUpdate = useCallback(async () => {
+    if (!isDesktop) return;
+    setUpdateCheckState({ status: 'checking' });
+    setUpdateError(null);
+    try {
+      const upd = await desktop.checkForUpdateManual();
+      if (upd) {
+        setAvailableUpdate(upd);
+        setUpdateDismissed(false);
+        setUpdateCheckState({ status: 'available' });
+        showNotice(`Nouvelle version v${upd.version} disponible !`);
+      } else {
+        const ver = appVersion || (await desktop.getAppVersion());
+        const msg = ver ? `ClipThat est à jour (v${ver})` : 'ClipThat est à jour';
+        setUpdateCheckState({ status: 'up-to-date', message: msg });
+        showNotice(msg);
+      }
+    } catch (err) {
+      const msg = formatError(err, 'Impossible de vérifier les mises à jour');
+      setUpdateCheckState({ status: 'error', message: msg });
+      showNotice(msg);
+    }
+  }, [isDesktop, appVersion, showNotice]);
+
+  // Listen to System Tray "Rechercher des mises à jour" (both live event & recreated-window flag)
+  useEffect(() => {
+    if (!isDesktop) return;
+    let unlisten: (() => void) | null = null;
+    desktop.onTrayCheckUpdate(() => {
+      handleManualCheckForUpdate();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    desktop.consumePendingUpdateCheck().then((pending) => {
+      if (pending) {
+        handleManualCheckForUpdate();
+      }
+    }).catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [isDesktop, handleManualCheckForUpdate]);
 
   const handleInstallUpdate = async () => {
     if (!availableUpdate || updatingApp) return;
@@ -206,16 +259,23 @@ export default function App() {
     }
   };
 
-  // Poll Desktop capture status every 2s
+  // Poll Desktop capture & upload queue status every 2s
   useEffect(() => {
     if (!isDesktop || !bootstrap) return;
     const tick = () => {
       desktop.getCaptureStatus().then(setCaptureStatus).catch(() => {});
+      desktop.getUploadQueueStatus().then(setUploadQueueStatus).catch(() => {});
     };
     tick();
     const id = window.setInterval(tick, 2000);
     return () => window.clearInterval(id);
   }, [isDesktop, bootstrap]);
+
+  const handleForceUploadNow = useCallback(async () => {
+    await desktop.forceUploadQueueNow();
+    desktop.getUploadQueueStatus().then(setUploadQueueStatus).catch(() => {});
+    showNotice('Envoi immédiat de la file d’attente lancé.');
+  }, [showNotice]);
 
   // Fetch media list whenever section/view/filters change
   const refreshMedia = useCallback(async () => {
@@ -478,6 +538,7 @@ export default function App() {
   const handleSaveLocalConfig = async (cfg: LocalConfig) => {
     await desktop.saveLocalConfig(cfg);
     setLocalConfig(cfg);
+    desktop.getUploadQueueStatus().then(setUploadQueueStatus).catch(() => {});
   };
 
   const updateBanner =
@@ -550,6 +611,7 @@ export default function App() {
       <TopBar
         user={bootstrap.user}
         captureStatus={captureStatus}
+        uploadQueueStatus={uploadQueueStatus}
         localConfig={localConfig}
         driveQuota={bootstrap.drive_quota}
         canGoBack={historyIdx > 0}
@@ -557,6 +619,7 @@ export default function App() {
         onBack={() => setHistoryIdx((i) => Math.max(0, i - 1))}
         onForward={() => setHistoryIdx((i) => Math.min(history.length - 1, i + 1))}
         onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
+        onForceUploadNow={handleForceUploadNow}
       />
       {updateBanner}
 
@@ -625,6 +688,13 @@ export default function App() {
             user={bootstrap.user}
             driveQuota={bootstrap.drive_quota}
             localConfig={localConfig}
+            appVersion={appVersion}
+            updateCheckState={updateCheckState}
+            availableUpdate={availableUpdate}
+            updatingApp={updatingApp}
+            updatePercent={updatePercent}
+            onCheckForUpdate={handleManualCheckForUpdate}
+            onInstallUpdate={handleInstallUpdate}
             onSaveLocalConfig={handleSaveLocalConfig}
             onLogout={handleLogout}
           />

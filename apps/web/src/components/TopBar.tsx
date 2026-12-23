@@ -6,16 +6,25 @@ import {
   Film,
   Menu,
   Minus,
+  PauseCircle,
+  Send,
   Square,
   X,
   UploadCloud,
 } from 'lucide-react';
 import { desktop, isTauri } from '../lib/platform';
-import type { CaptureStatus, DriveQuota, LocalConfig, UserProfile } from '../types/api';
+import type {
+  CaptureStatus,
+  DriveQuota,
+  LocalConfig,
+  UploadQueueStatus,
+  UserProfile,
+} from '../types/api';
 
 interface TopBarProps {
   user: UserProfile;
   captureStatus: CaptureStatus | null;
+  uploadQueueStatus: UploadQueueStatus | null;
   localConfig: LocalConfig | null;
   driveQuota: DriveQuota;
   canGoBack: boolean;
@@ -23,11 +32,13 @@ interface TopBarProps {
   onBack: () => void;
   onForward: () => void;
   onToggleMobileMenu: () => void;
+  onForceUploadNow: () => Promise<void>;
 }
 
 export function TopBar({
   user,
   captureStatus,
+  uploadQueueStatus,
   localConfig,
   driveQuota,
   canGoBack,
@@ -35,6 +46,7 @@ export function TopBar({
   onBack,
   onForward,
   onToggleMobileMenu,
+  onForceUploadNow,
 }: TopBarProps) {
   const isDesktop = isTauri();
   const shortKey = localConfig?.capture.hotkey_short_clip ?? 'F8';
@@ -132,11 +144,69 @@ export function TopBar({
 
       {/* Right: Drive sync status + Active profile pill + Window controls */}
       <div className="flex items-center gap-2.5 shrink-0">
-        {isDesktop && captureStatus && captureStatus.pending_uploads > 0 ? (
-          <div className="hidden sm:flex items-center gap-1.5 px-2 py-1 rounded-md bg-surface border border-border text-[11px] text-zinc-300 tabular-nums">
-            <UploadCloud className="w-3.5 h-3.5 text-accent" />
-            <span>Sync {captureStatus.pending_uploads}</span>
-          </div>
+        {isDesktop &&
+        ((uploadQueueStatus && uploadQueueStatus.pending_count > 0) ||
+          (captureStatus && captureStatus.pending_uploads > 0)) ? (
+          (() => {
+            const count =
+              uploadQueueStatus?.pending_count ?? captureStatus?.pending_uploads ?? 0;
+            const paused = uploadQueueStatus?.paused_for_game ?? false;
+            const pct = uploadQueueStatus?.active_progress_percent;
+            const rateLabel =
+              uploadQueueStatus?.rate_limit_kbps === 250
+                ? '250 Ko/s max'
+                : uploadQueueStatus?.rate_limit_kbps === 1024
+                  ? '1 Mo/s max'
+                  : 'Débit illimité';
+            const tooltip = paused
+              ? `${count} clip${count > 1 ? 's' : ''} sauvegardé${count > 1 ? 's' : ''} localement — envoi en pause pendant ${uploadQueueStatus?.active_game_name ?? 'le jeu'}`
+              : [
+                  uploadQueueStatus?.active_upload_title
+                    ? `Envoi : ${uploadQueueStatus.active_upload_title}`
+                    : `${count} fichier${count > 1 ? 's' : ''} en attente`,
+                  rateLabel,
+                  uploadQueueStatus?.last_error ? `Erreur : ${uploadQueueStatus.last_error}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' • ');
+
+            if (paused) {
+              return (
+                <div
+                  className="hidden sm:flex items-center gap-1.5 px-2 py-1 rounded-md bg-amber-950/40 border border-amber-700/60 text-[11px] text-amber-200 tabular-nums"
+                  title={tooltip}
+                >
+                  <PauseCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>
+                    {count} clip{count > 1 ? 's' : ''} en attente — jeu en cours
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onForceUploadNow()}
+                    className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-[10px] font-medium text-amber-100 transition-colors"
+                    title="Forcer l'envoi immédiat de la file d'attente"
+                  >
+                    <Send className="w-2.5 h-2.5" />
+                    Envoyer maintenant
+                  </button>
+                </div>
+              );
+            }
+
+            return (
+              <div
+                className="hidden sm:flex items-center gap-1.5 px-2 py-1 rounded-md bg-surface border border-border text-[11px] text-zinc-300 tabular-nums"
+                title={tooltip}
+              >
+                <UploadCloud className="w-3.5 h-3.5 text-accent shrink-0" />
+                <span>
+                  {pct !== null && pct !== undefined
+                    ? `Envoi ${pct}%${count > 1 ? ` (${count})` : ''}`
+                    : `Sync ${count}`}
+                </span>
+              </div>
+            );
+          })()
         ) : (
           <div
             className="hidden sm:flex items-center gap-1.5 px-2 py-1 rounded-md bg-surface border border-border text-[11px] text-zinc-400"

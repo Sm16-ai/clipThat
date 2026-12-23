@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::encoder::configure_hidden_command;
+use crate::encoder::{configure_capture_command, configure_hidden_command};
 use crate::error::{CaptureError, CaptureResult};
 use crate::ring_buffer::AudioTrackRingBuffer;
 
@@ -446,7 +446,7 @@ pub fn generate_clip_thumbnail(
     };
 
     let mut thumb_cmd = Command::new(ffmpeg_path);
-    configure_hidden_command(&mut thumb_cmd);
+    configure_capture_command(&mut thumb_cmd, true);
     thumb_cmd.args([
         "-y",
         "-hide_banner",
@@ -471,7 +471,7 @@ pub fn generate_clip_thumbnail(
 
     if !ok {
         let mut fallback = Command::new(ffmpeg_path);
-        configure_hidden_command(&mut fallback);
+        configure_capture_command(&mut fallback, true);
         fallback.args([
             "-y",
             "-hide_banner",
@@ -511,7 +511,7 @@ pub fn mux_multitrack_clip(
     thumbnail_path: &Path,
 ) -> CaptureResult<()> {
     let mut cmd = Command::new(ffmpeg_path);
-    configure_hidden_command(&mut cmd);
+    configure_capture_command(&mut cmd, true);
     cmd.args([
         "-y",
         "-hide_banner",

@@ -16,7 +16,9 @@ use tracing_subscriber::EnvFilter;
 use crate::commands::DesktopState;
 use crate::config_store::{load_local_config, resolve_binary};
 use crate::local_media::start_local_editor_media_server;
-use crate::tray::{attach_zero_webview_close_handler, setup_system_tray};
+use crate::tray::{
+    attach_zero_webview_close_handler, open_or_recreate_main_window, setup_system_tray,
+};
 use crate::upload_queue::UploadQueue;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -31,19 +33,43 @@ pub fn run() {
     let config_arc = Arc::new(Mutex::new(initial_config.clone()));
     let app_title_arc = Arc::new(Mutex::new("Sm16 Clip That".to_string()));
     let allow_exit = Arc::new(AtomicBool::new(false));
+    let pending_update_check = Arc::new(AtomicBool::new(false));
     let ffmpeg_path = resolve_binary("ffmpeg");
     let ffprobe_path = resolve_binary("ffprobe");
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let allow_exit_setup = allow_exit.clone();
+    let pending_update_setup = pending_update_check.clone();
 
     let app = tauri::Builder::default()
+        // Must be registered FIRST so launching a second instance focuses/recreates the existing window.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(state) = app.try_state::<DesktopState>() {
+                let title = state.app_title.lock().clone();
+                let _ = open_or_recreate_main_window(
+                    app,
+                    &title,
+                    state.config.clone(),
+                    state.allow_exit.clone(),
+                );
+            } else if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(move |app| {
             let cfg_for_tray = config_arc.clone();
             let title_for_tray = app_title_arc.clone();
-            setup_system_tray(app, title_for_tray, cfg_for_tray, allow_exit_setup.clone())?;
+            setup_system_tray(
+                app,
+                title_for_tray,
+                cfg_for_tray,
+                allow_exit_setup.clone(),
+                pending_update_setup.clone(),
+            )?;
 
             if let Some(main_win) = app.get_webview_window("main") {
                 if start_minimized {
@@ -68,7 +94,11 @@ pub fn run() {
                 ffmpeg_path.clone(),
                 rt_handle.clone(),
             );
-            let upload_queue = UploadQueue::new(config_arc.clone(), rt_handle.clone());
+            let upload_queue = UploadQueue::new(
+                config_arc.clone(),
+                capture_mgr.clone(),
+                rt_handle.clone(),
+            );
 
             let q_clone = upload_queue.clone();
             rt_handle.spawn(async move {
@@ -86,6 +116,7 @@ pub fn run() {
                 config: config_arc,
                 app_title: app_title_arc,
                 allow_exit: allow_exit_setup,
+                pending_update_check: pending_update_setup,
                 capture: capture_mgr,
                 upload_queue,
                 ffmpeg_path,
@@ -106,6 +137,8 @@ pub fn run() {
             commands::list_audio_devices,
             commands::get_capture_status,
             commands::get_upload_queue_status,
+            commands::force_upload_queue_now,
+            commands::consume_pending_update_check,
             commands::test_feedback_sound,
             commands::window_minimize,
             commands::window_toggle_maximize,
