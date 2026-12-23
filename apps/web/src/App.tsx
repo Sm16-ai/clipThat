@@ -425,7 +425,7 @@ export default function App() {
     const updatedMap = new Map<string, MediaItem>();
     await Promise.all(
       targets.map(async (it) => {
-        const nextTitle = appendKeywordToTitle(it.title, label);
+        const nextTitle = appendKeywordToTitle(it.title, label, it.game_name);
         if (nextTitle === it.title) return;
         const updated = await api.updateMedia(it.id, { title: nextTitle });
         updatedMap.set(it.id, updated);

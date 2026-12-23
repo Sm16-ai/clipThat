@@ -458,6 +458,7 @@ export function MediaCard({
         {titlePopoverOpen && isOwner && (
           <KeywordTitlePopover
             initialTitle={item.title}
+            gameName={item.game_name}
             keywords={keywords}
             onSave={(newTitle) => onRename(item.id, newTitle)}
             onCreateKeyword={onCreateKeyword}
