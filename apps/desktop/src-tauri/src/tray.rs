@@ -19,7 +19,9 @@ pub fn attach_zero_webview_close_handler(
     let win_clone = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
-            if config.lock().system.minimize_to_tray_on_close {
+            if !allow_exit.load(Ordering::SeqCst)
+                && config.lock().system.minimize_to_tray_on_close
+            {
                 api.prevent_close();
                 // CRITICAL: Destroy WebView2 completely so 0 MB of browser memory stays in game.
                 let _ = win_clone.destroy();

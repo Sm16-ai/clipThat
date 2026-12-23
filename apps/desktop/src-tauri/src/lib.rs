@@ -38,6 +38,8 @@ pub fn run() {
     let allow_exit_setup = allow_exit.clone();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(move |app| {
             let cfg_for_tray = config_arc.clone();
             let title_for_tray = app_title_arc.clone();
@@ -108,6 +110,8 @@ pub fn run() {
             commands::window_minimize,
             commands::window_toggle_maximize,
             commands::window_close_to_tray,
+            commands::prepare_app_restart,
+            commands::cancel_app_restart,
             commands::prepare_clip_for_editor,
             commands::save_edited_clip_to_drive,
             commands::export_discord_clip,
@@ -118,8 +122,8 @@ pub fn run() {
 
     let allow_exit_run = allow_exit.clone();
     app.run(move |_app_handle, event| {
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
-            if !allow_exit_run.load(Ordering::SeqCst) {
+        if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+            if code.is_none() && !allow_exit_run.load(Ordering::SeqCst) {
                 api.prevent_exit();
             }
         }

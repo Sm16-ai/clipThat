@@ -29,6 +29,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["msi", "nsis"],
     "icon": [
       "icons/32x32.png",
@@ -36,5 +37,16 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERGNjAyOTg3RDBDQjkyNzYKUldSMmtzdlFoeWxnMzBYZlYrS011L1ZXeDlNY0Fkc2hhUkowNXFSejdwUWlkejViZ1Zkb3lGakwK",
+      "endpoints": [
+        "https://github.com/Sm16-ai/clipThat/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

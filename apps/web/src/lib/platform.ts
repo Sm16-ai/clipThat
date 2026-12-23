@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { relaunch } from '@tauri-apps/plugin-process';
+import { check, type Update } from '@tauri-apps/plugin-updater';
 import type {
   AudioDeviceInfo,
   CaptureStatus,
@@ -112,5 +114,29 @@ export const desktop = {
   async onEditorProgress(cb: (ev: EditProgressEvent) => void): Promise<UnlistenFn> {
     if (!isTauri()) return () => {};
     return await listen<EditProgressEvent>('editor-progress', (event) => cb(event.payload));
+  },
+
+  async prepareAppRestart(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('prepare_app_restart');
+  },
+
+  async cancelAppRestart(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('cancel_app_restart');
+  },
+
+  async checkForUpdate(): Promise<Update | null> {
+    if (!isTauri() || import.meta.env.DEV) return null;
+    try {
+      return await check();
+    } catch {
+      return null;
+    }
+  },
+
+  async relaunchApp(): Promise<void> {
+    if (!isTauri()) return;
+    await relaunch();
   },
 };

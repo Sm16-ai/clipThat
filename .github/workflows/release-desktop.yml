@@ -1,0 +1,81 @@
+name: Release Desktop (Windows NSIS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Sync Tauri version from git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}" -replace '^v', ''
+          if ($ver -match '^\d+\.\d+\.\d+') {
+            $confPath = "apps/desktop/src-tauri/tauri.conf.json"
+            $json = Get-Content -Raw $confPath | ConvertFrom-Json
+            $json.version = $ver
+            $json | ConvertTo-Json -Depth 20 | Set-Content -Path $confPath -Encoding UTF8
+            Write-Host "Synced tauri.conf.json version to $ver"
+          }
+
+      - name: Download static FFmpeg & FFprobe sidecars
+        shell: pwsh
+        run: |
+          $binDir = "apps/desktop/src-tauri/binaries"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $ffmpeg = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ffmpeg -or -not $ffprobe) {
+            throw "FFmpeg or FFprobe not found in downloaded archive"
+          }
+          Copy-Item -Force $ffmpeg.FullName "$binDir/ffmpeg-x86_64-pc-windows-msvc.exe"
+          Copy-Item -Force $ffprobe.FullName "$binDir/ffprobe-x86_64-pc-windows-msvc.exe"
+          Get-ChildItem $binDir | Select-Object Name, Length
+
+      - name: Install frontend & desktop CLI dependencies
+        shell: pwsh
+        run: |
+          npm --prefix apps/web ci
+          npm --prefix apps/desktop ci
+
+      - name: Build signed NSIS installer and publish GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: "Clip That ${{ github.ref_name }}"
+          releaseBody: "Mise à jour automatique disponible directement depuis Clip That Desktop."
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
+          args: --bundles nsis --config src-tauri/tauri.bundle.conf.json

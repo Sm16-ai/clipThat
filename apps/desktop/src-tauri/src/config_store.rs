@@ -17,7 +17,14 @@ pub fn config_file_path() -> PathBuf {
 pub fn load_local_config() -> LocalConfig {
     let path = config_file_path();
     if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<LocalConfig>(&text) {
+        if let Ok(mut cfg) = serde_json::from_str::<LocalConfig>(&text) {
+            #[cfg(not(debug_assertions))]
+            {
+                if cfg.server_url.trim().is_empty() || shared::is_local_dev_url(&cfg.server_url) {
+                    cfg.server_url = shared::default_server_url().to_string();
+                    let _ = save_local_config(&cfg);
+                }
+            }
             return cfg;
         }
     }

@@ -14,7 +14,31 @@ import type {
 } from '../types/api';
 import { desktop, isTauri } from './platform';
 
-let desktopBaseUrl = 'http://127.0.0.1:8080';
+export const DEFAULT_SERVER_URL = import.meta.env.DEV
+  ? 'http://localhost:3080'
+  : 'https://sm16.fun';
+
+export function isLocalServerUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  const lower = url.trim().toLowerCase();
+  return (
+    lower.includes('://localhost') ||
+    lower.includes('://127.0.0.1') ||
+    lower.startsWith('localhost') ||
+    lower.startsWith('127.0.0.1')
+  );
+}
+
+export function normalizeReleaseServerUrl(url: string | null | undefined): string {
+  const trimmed = url?.trim() ?? '';
+  if (!trimmed) return DEFAULT_SERVER_URL;
+  if (!import.meta.env.DEV && isLocalServerUrl(trimmed)) {
+    return DEFAULT_SERVER_URL;
+  }
+  return trimmed;
+}
+
+let desktopBaseUrl = DEFAULT_SERVER_URL;
 let desktopToken: string | null = null;
 
 export function setDesktopConnection(serverUrl: string, token: string | null) {

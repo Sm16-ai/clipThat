@@ -146,10 +146,29 @@ pub struct LocalConfig {
     pub system: SystemConfig,
 }
 
+pub fn default_server_url() -> &'static str {
+    #[cfg(debug_assertions)]
+    {
+        "http://localhost:3080"
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        "https://sm16.fun"
+    }
+}
+
+pub fn is_local_dev_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("://localhost")
+        || lower.contains("://127.0.0.1")
+        || lower.starts_with("localhost")
+        || lower.starts_with("127.0.0.1")
+}
+
 impl Default for LocalConfig {
     fn default() -> Self {
         Self {
-            server_url: "http://127.0.0.1:8080".to_string(),
+            server_url: default_server_url().to_string(),
             video: VideoCaptureConfig::default(),
             audio: AudioCaptureConfig::default(),
             capture: CaptureHotkeysConfig::default(),

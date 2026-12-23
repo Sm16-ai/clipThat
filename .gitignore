@@ -8,8 +8,12 @@ node_modules/
 apps/web/dist/
 apps/web/.vite/
 
-# Tauri generated schemas
+# Tauri generated schemas, bundled sidecar binaries & signing keys
 apps/desktop/src-tauri/gen/schemas/
+apps/desktop/src-tauri/binaries/*.exe
+*.key
+*.key.pub
+.tauri/
 
 # Environment & local runtime data
 .env

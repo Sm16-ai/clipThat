@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Camera, Film, Settings, Users, X } from 'lucide-react';
-import { api, setDesktopConnection } from './lib/api';
+import { Camera, Download, Film, RefreshCw, Settings, Users, X } from 'lucide-react';
+import type { Update } from '@tauri-apps/plugin-updater';
+import {
+  api,
+  DEFAULT_SERVER_URL,
+  formatError,
+  isLocalServerUrl,
+  normalizeReleaseServerUrl,
+  setDesktopConnection,
+} from './lib/api';
 import { desktop, isTauri } from './lib/platform';
 import type {
   AppBootstrapResponse,
@@ -54,6 +62,13 @@ export default function App() {
     initialTab: 'details' | 'editor';
   } | null>(null);
 
+  // Silent Tauri updater state (release desktop only)
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const [updatePercent, setUpdatePercent] = useState<number | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
   const showNotice = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
@@ -82,18 +97,40 @@ export default function App() {
     return data;
   }, [isDesktop]);
 
-  // Initial session & Desktop config restore
+  // Initial session & Desktop config restore (plus release localhost -> https://sm16.fun migration)
   useEffect(() => {
     let active = true;
     (async () => {
       try {
+        if (!import.meta.env.DEV) {
+          try {
+            for (let i = 0; i < window.localStorage.length; i += 1) {
+              const key = window.localStorage.key(i);
+              if (!key) continue;
+              if (key.toLowerCase().includes('server') || key.toLowerCase().includes('clipthat')) {
+                const val = window.localStorage.getItem(key);
+                if (val && isLocalServerUrl(val)) {
+                  window.localStorage.setItem(key, DEFAULT_SERVER_URL);
+                }
+              }
+            }
+          } catch {
+            // ignore storage errors
+          }
+        }
+
         if (isDesktop) {
-          const [cfg, token] = await Promise.all([
+          const [rawCfg, token] = await Promise.all([
             desktop.getLocalConfig(),
             desktop.getSessionToken(),
           ]);
+          let cfg = rawCfg;
+          if (cfg && !import.meta.env.DEV && isLocalServerUrl(cfg.server_url)) {
+            cfg = { ...cfg, server_url: DEFAULT_SERVER_URL };
+            desktop.saveLocalConfig(cfg).catch(() => {});
+          }
           if (active && cfg) setLocalConfig(cfg);
-          setDesktopConnection(cfg?.server_url ?? 'http://127.0.0.1:8080', token);
+          setDesktopConnection(normalizeReleaseServerUrl(cfg?.server_url), token);
           if (!token) {
             setInitializing(false);
             return;
@@ -110,6 +147,52 @@ export default function App() {
       active = false;
     };
   }, [isDesktop, loadBootstrap]);
+
+  // Silent background check for updates on launch (release Desktop only, never blocks UI)
+  useEffect(() => {
+    if (!isDesktop || import.meta.env.DEV) return;
+    let active = true;
+    desktop
+      .checkForUpdate()
+      .then((upd) => {
+        if (active && upd) {
+          setAvailableUpdate(upd);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isDesktop]);
+
+  const handleInstallUpdate = async () => {
+    if (!availableUpdate || updatingApp) return;
+    setUpdatingApp(true);
+    setUpdateError(null);
+    setUpdatePercent(0);
+    let downloaded = 0;
+    let total = 0;
+    try {
+      await desktop.prepareAppRestart();
+      await availableUpdate.downloadAndInstall((event) => {
+        if (event.event === 'Started') {
+          total = event.data.contentLength ?? 0;
+        } else if (event.event === 'Progress') {
+          downloaded += event.data.chunkLength;
+          if (total > 0) {
+            setUpdatePercent(Math.min(100, Math.round((downloaded / total) * 100)));
+          }
+        } else if (event.event === 'Finished') {
+          setUpdatePercent(100);
+        }
+      });
+      await desktop.relaunchApp();
+    } catch (err) {
+      await desktop.cancelAppRestart().catch(() => {});
+      setUpdateError(formatError(err, 'Échec de la mise à jour'));
+      setUpdatingApp(false);
+    }
+  };
 
   // Poll Desktop capture status every 2s
   useEffect(() => {
@@ -181,7 +264,7 @@ export default function App() {
       await loadBootstrap();
     } catch (err) {
       if (isDesktop) {
-        setDesktopConnection(cleanUrl || localConfig?.server_url || 'http://127.0.0.1:8080', null);
+        setDesktopConnection(cleanUrl || localConfig?.server_url || DEFAULT_SERVER_URL, null);
       }
       throw err;
     }
@@ -255,6 +338,45 @@ export default function App() {
     setLocalConfig(cfg);
   };
 
+  const updateBanner =
+    availableUpdate && !updateDismissed ? (
+      <div className="bg-surface border-b border-accent/50 px-3 py-1.5 flex items-center justify-between gap-3 text-xs shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <Download className="w-3.5 h-3.5 text-accent shrink-0" />
+          <span className="text-zinc-200 truncate">
+            Nouvelle version <strong className="font-semibold">v{availableUpdate.version}</strong>{' '}
+            disponible
+          </span>
+          {updateError && <span className="text-red-400 text-[11px] truncate">• {updateError}</span>}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={updatingApp}
+            onClick={handleInstallUpdate}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-accent hover:bg-accent-hover disabled:opacity-60 text-[11px] font-semibold text-white transition-colors"
+          >
+            <RefreshCw className={`w-3 h-3 ${updatingApp ? 'animate-spin' : ''}`} />
+            {updatingApp
+              ? updatePercent !== null && updatePercent < 100
+                ? `Téléchargement ${updatePercent}%...`
+                : 'Installation...'
+              : 'Mettre à jour et relancer'}
+          </button>
+          {!updatingApp && (
+            <button
+              type="button"
+              onClick={() => setUpdateDismissed(true)}
+              className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-surface-hover"
+              title="Masquer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+    ) : null;
+
   if (initializing) {
     return (
       <div className="min-h-screen bg-canvas flex items-center justify-center text-xs text-zinc-400">
@@ -265,10 +387,15 @@ export default function App() {
 
   if (!bootstrap) {
     return (
-      <LoginScreen
-        initialServerUrl={localConfig?.server_url ?? 'http://127.0.0.1:8080'}
-        onLogin={handleLogin}
-      />
+      <div className="min-h-screen bg-canvas flex flex-col">
+        {updateBanner}
+        <div className="flex-1 flex flex-col">
+          <LoginScreen
+            initialServerUrl={normalizeReleaseServerUrl(localConfig?.server_url)}
+            onLogin={handleLogin}
+          />
+        </div>
+      </div>
     );
   }
 
@@ -289,6 +416,7 @@ export default function App() {
         onForward={() => setHistoryIdx((i) => Math.min(history.length - 1, i + 1))}
         onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
       />
+      {updateBanner}
 
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         <IconRail

@@ -135,6 +135,21 @@ pub fn window_toggle_maximize(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Allows the Tauri updater / relaunch flow to close and restart the application cleanly.
+#[tauri::command]
+pub fn prepare_app_restart(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.allow_exit.store(true, Ordering::SeqCst);
+    state.capture.shutdown();
+    Ok(())
+}
+
+/// Restores tray close protection if an update installation fails before restart.
+#[tauri::command]
+pub fn cancel_app_restart(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.allow_exit.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
 /// Destroys WebView2 completely so the app consumes minimal RAM in the System Tray while gaming.
 #[tauri::command]
 pub fn window_close_to_tray(

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Lock, Server, Film, Minus, X } from 'lucide-react';
-import { formatError } from '../lib/api';
+import { Lock, Server, Film, Minus, X, ChevronDown, ChevronUp } from 'lucide-react';
+import { formatError, normalizeReleaseServerUrl } from '../lib/api';
 import { desktop, isTauri } from '../lib/platform';
 
 interface LoginScreenProps {
@@ -11,8 +11,9 @@ interface LoginScreenProps {
 export function LoginScreen({ initialServerUrl, onLogin }: LoginScreenProps) {
   const [username, setUsername] = useState('Sm16');
   const [password, setPassword] = useState('');
-  const [serverUrl, setServerUrl] = useState(initialServerUrl);
+  const [serverUrl, setServerUrl] = useState(() => normalizeReleaseServerUrl(initialServerUrl));
   const [serverUrlTouched, setServerUrlTouched] = useState(false);
+  const [showAdvancedServer, setShowAdvancedServer] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const passwordInputRef = useRef<HTMLInputElement>(null);
@@ -20,7 +21,7 @@ export function LoginScreen({ initialServerUrl, onLogin }: LoginScreenProps) {
 
   useEffect(() => {
     if (!serverUrlTouched && initialServerUrl) {
-      setServerUrl(initialServerUrl);
+      setServerUrl(normalizeReleaseServerUrl(initialServerUrl));
     }
   }, [initialServerUrl, serverUrlTouched]);
 
@@ -30,7 +31,7 @@ export function LoginScreen({ initialServerUrl, onLogin }: LoginScreenProps) {
     setError(null);
     setLoading(true);
     try {
-      await onLogin(username.trim(), password, serverUrl.trim());
+      await onLogin(username.trim(), password, normalizeReleaseServerUrl(serverUrl));
     } catch (err) {
       setError(formatError(err, 'Connexion échouée'));
       window.setTimeout(() => {
@@ -84,29 +85,6 @@ export function LoginScreen({ initialServerUrl, onLogin }: LoginScreenProps) {
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {desktopMode && (
-              <div>
-                <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                  URL du serveur
-                </label>
-                <div className="relative">
-                  <Server className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="url"
-                    value={serverUrl}
-                    onChange={(e) => {
-                      setServerUrlTouched(true);
-                      setServerUrl(e.target.value);
-                      if (error) setError(null);
-                    }}
-                    required
-                    placeholder="https://clips.mon-domaine.fr"
-                    className="w-full bg-canvas border border-border rounded-md pl-8 pr-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-zinc-500"
-                  />
-                </div>
-              </div>
-            )}
-
             <div>
               <label className="block text-xs font-medium text-zinc-400 mb-1.5">Profil</label>
               <div className="grid grid-cols-2 gap-2">
@@ -171,6 +149,46 @@ export function LoginScreen({ initialServerUrl, onLogin }: LoginScreenProps) {
             >
               {loading ? 'Connexion...' : 'Se connecter'}
             </button>
+
+            {desktopMode && (
+              <div className="pt-1 border-t border-border/60">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedServer((v) => !v)}
+                  className="w-full flex items-center justify-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors py-1"
+                >
+                  <span>Avancé / Serveur personnalisé</span>
+                  {showAdvancedServer ? (
+                    <ChevronUp className="w-3 h-3" />
+                  ) : (
+                    <ChevronDown className="w-3 h-3" />
+                  )}
+                </button>
+
+                {showAdvancedServer && (
+                  <div className="mt-2">
+                    <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                      URL du serveur
+                    </label>
+                    <div className="relative">
+                      <Server className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="url"
+                        value={serverUrl}
+                        onChange={(e) => {
+                          setServerUrlTouched(true);
+                          setServerUrl(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        required
+                        placeholder="https://sm16.fun"
+                        className="w-full bg-canvas border border-border rounded-md pl-8 pr-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-zinc-500"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </form>
         </div>
       </div>
