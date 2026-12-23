@@ -121,7 +121,7 @@ impl UploadQueue {
             app_handle,
             notify: Notify::new(),
             http: reqwest::Client::builder()
-                .user_agent("ClipThat-Desktop/0.1")
+                .user_agent(concat!("ClipThat-Desktop/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .expect("reqwest desktop client"),
         });
