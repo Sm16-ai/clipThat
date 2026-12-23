@@ -99,7 +99,10 @@ pub fn build_router(state: AppState) -> Router {
             "/keywords",
             get(routes::collections::list_keywords).post(routes::collections::create_keyword),
         )
-        .route("/keywords/:id", delete(routes::collections::delete_keyword))
+        .route(
+            "/keywords/:id",
+            patch(routes::collections::rename_keyword).delete(routes::collections::delete_keyword),
+        )
         .fallback(|| async {
             error::ApiError::NotFound("Route API introuvable.".to_string())
         });

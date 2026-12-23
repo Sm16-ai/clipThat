@@ -49,6 +49,9 @@ interface MediaModalProps {
   onNext: () => void;
   onItemUpdated: (updated: MediaItem) => void;
   onItemDeleted: (mediaId: string) => void;
+  onCreateKeyword: (label: string) => Promise<void>;
+  onRenameKeyword: (id: string, label: string) => Promise<void>;
+  onDeleteKeyword: (id: string) => Promise<void>;
 }
 
 const DEFAULT_AUDIO_MIX: AudioMixConfig = {
@@ -75,6 +78,9 @@ export function MediaModal({
   onNext,
   onItemUpdated,
   onItemDeleted,
+  onCreateKeyword,
+  onRenameKeyword,
+  onDeleteKeyword,
 }: MediaModalProps) {
   const canEdit = isOwner && isDesktop && item.media_type === 'clip';
   const [tab, setTab] = useState<'details' | 'editor'>(
@@ -701,6 +707,9 @@ export function MediaModal({
                 onItemDeleted(mid);
                 onClose();
               }}
+              onCreateKeyword={onCreateKeyword}
+              onRenameKeyword={onRenameKeyword}
+              onDeleteKeyword={onDeleteKeyword}
             />
           ) : (
             <EditorPanel

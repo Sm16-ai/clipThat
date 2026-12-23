@@ -15,7 +15,7 @@ use crate::editor::probe_media;
 use crate::encoder::{
     build_ddagrab_ffmpeg_args, configure_hidden_command, detect_best_encoder,
     detect_ddagrab_support, encoder_live_capture_args, encoder_name, live_capture_bitrate_plan,
-    resolution_scale_filter,
+    resolution_scale_filter, BT709_COLOR_OUTPUT_ARGS, BT709_SETPARAMS_FILTER,
 };
 use crate::game_detect::{detect_active_game, find_process_pid_by_name, DetectedGame};
 use crate::hotkeys::{parse_vk, start_global_hotkeys, HotkeyAction, HotkeyBindings};
@@ -551,6 +551,10 @@ impl CaptureManager {
         let _ = std::fs::create_dir_all(&temp_dir);
         let id = Uuid::new_v4().to_string();
         let timestamp_label = Utc::now().format("%d/%m %H:%M").to_string();
+        let live_game_name = detect_active_game(&cfg.capture.game_aliases)
+            .map(|g| g.game_name)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| game.game_name.clone());
 
         match action {
             HotkeyAction::Screenshot => {
@@ -605,8 +609,8 @@ impl CaptureManager {
                     temp_file_path: out_path,
                     temp_thumbnail_path: thumb_path,
                     media_type: MediaType::Screenshot,
-                    title: format!("{} — Capture {}", game.game_name, timestamp_label),
-                    game_name: game.game_name,
+                    title: format!("{} — Capture {}", live_game_name, timestamp_label),
+                    game_name: live_game_name,
                     duration_ms: None,
                     file_size_bytes,
                     width: frame.width as i32,
@@ -780,8 +784,8 @@ impl CaptureManager {
                     temp_file_path: mp4_path,
                     temp_thumbnail_path: thumb_path,
                     media_type: MediaType::Clip,
-                    title: format!("{} — {}", game.game_name, timestamp_label),
-                    game_name: game.game_name,
+                    title: format!("{} — {}", live_game_name, timestamp_label),
+                    game_name: live_game_name,
                     duration_ms: Some((probed_dur * 1000.0).round() as i64),
                     file_size_bytes,
                     width: probed_w as i32,
@@ -845,8 +849,14 @@ fn spawn_rawvideo_fallback_encoder(
         live_capture_bitrate_plan(resolution, fps, user_bitrate_kbps);
     let mut vf_parts = vec!["setpts=PTS-STARTPTS".to_string()];
     if let Some(scale) = resolution_scale_filter(resolution, src_w, src_h) {
-        vf_parts.push(scale);
+        vf_parts.push(format!(
+            "{scale}:in_range=full:out_range=tv:out_color_matrix=bt709"
+        ));
+    } else {
+        vf_parts.push("scale=in_range=full:out_range=tv:out_color_matrix=bt709".to_string());
     }
+    vf_parts.push("format=yuv420p".to_string());
+    vf_parts.push(BT709_SETPARAMS_FILTER.to_string());
 
     let mut args = vec![
         "-hide_banner".to_string(),
@@ -876,6 +886,7 @@ fn spawn_rawvideo_fallback_encoder(
         bufsize_kbps,
         cq,
     ));
+    args.extend(BT709_COLOR_OUTPUT_ARGS.iter().map(|s| (*s).to_string()));
     args.extend([
         "-fps_mode".to_string(),
         "cfr".to_string(),

@@ -210,6 +210,11 @@ pub struct CreateKeywordRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameKeywordRequest {
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToggleReactionRequest {
     pub emoji: String,
 }

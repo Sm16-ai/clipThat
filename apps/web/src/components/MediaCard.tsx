@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
+  Check,
   Cloud,
   FolderPlus,
   Gamepad2,
@@ -10,7 +11,7 @@ import {
   Play,
   SlidersHorizontal,
   Star,
-  Check,
+  Trash2,
 } from 'lucide-react';
 import { resolveMediaUrl } from '../lib/api';
 import { formatBytes, formatDurationMs, formatShortDate } from '../lib/format';
@@ -23,11 +24,18 @@ interface MediaCardProps {
   isDesktop: boolean;
   keywords: KeywordTag[];
   myAlbums: Album[];
+  selected: boolean;
+  selectionMode: boolean;
+  onToggleSelect: (id: string) => void;
   onOpen: (item: MediaItem, openEditor?: boolean) => void;
   onRename: (id: string, title: string) => Promise<void>;
   onToggleFavorite: (id: string) => Promise<void>;
+  onQuickDelete: (item: MediaItem) => void;
   onAssignAlbums: (mediaId: string, albumIds: string[]) => Promise<void>;
   onCopyShareLink: (item: MediaItem) => Promise<void>;
+  onCreateKeyword: (label: string) => Promise<void>;
+  onRenameKeyword: (id: string, label: string) => Promise<void>;
+  onDeleteKeyword: (id: string) => Promise<void>;
 }
 
 export function MediaCard({
@@ -36,22 +44,103 @@ export function MediaCard({
   isDesktop,
   keywords,
   myAlbums,
+  selected,
+  selectionMode,
+  onToggleSelect,
   onOpen,
   onRename,
   onToggleFavorite,
+  onQuickDelete,
   onAssignAlbums,
   onCopyShareLink,
+  onCreateKeyword,
+  onRenameKeyword,
+  onDeleteKeyword,
 }: MediaCardProps) {
   const [titlePopoverOpen, setTitlePopoverOpen] = useState(false);
   const [albumPopoverOpen, setAlbumPopoverOpen] = useState(false);
   const [thumbFailed, setThumbFailed] = useState(false);
 
+  // Hover Scrub preview state (clips only)
+  const [hoverActive, setHoverActive] = useState(false);
+  const [videoReady, setVideoReady] = useState(false);
+  const [scrubRatio, setScrubRatio] = useState<number | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
   const thumbSrc = resolveMediaUrl(item.thumbnail_url);
+  const streamSrc = resolveMediaUrl(item.stream_url);
   const totalReactions = item.reactions.reduce((acc, r) => acc + r.count, 0);
 
   useEffect(() => {
     setThumbFailed(false);
   }, [thumbSrc]);
+
+  const stopHoverPreview = () => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    const v = videoRef.current;
+    if (v) {
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+    }
+    setHoverActive(false);
+    setVideoReady(false);
+    setScrubRatio(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+      if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const handleThumbMouseEnter = () => {
+    if (item.media_type !== 'clip') return;
+    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = window.setTimeout(() => {
+      setHoverActive(true);
+    }, 180);
+  };
+
+  const handleThumbMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (item.media_type !== 'clip' || !hoverActive) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    setScrubRatio(ratio);
+
+    if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+    rafRef.current = window.requestAnimationFrame(() => {
+      const v = videoRef.current;
+      if (v && v.readyState >= 1 && Number.isFinite(v.duration) && v.duration > 0) {
+        try {
+          v.currentTime = ratio * v.duration;
+        } catch {
+          // ignore transient seek errors while buffering
+        }
+      }
+    });
+  };
+
+  const handleCardPrimaryClick = (e: React.MouseEvent) => {
+    if (isOwner && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      onToggleSelect(item.id);
+      return;
+    }
+    onOpen(item, false);
+  };
 
   const toggleAlbum = async (albumId: string) => {
     const exists = item.album_ids.includes(albumId);
@@ -62,12 +151,28 @@ export function MediaCard({
   };
 
   return (
-    <article className="relative bg-surface hover:bg-surface-hover border border-border rounded-lg transition-colors flex flex-col">
-      {/* 16:9 Thumbnail */}
-      <button
-        type="button"
-        onClick={() => onOpen(item, false)}
-        className="relative aspect-video w-full bg-canvas rounded-t-lg overflow-hidden group text-left block"
+    <article
+      className={`group/card relative bg-surface hover:bg-surface-hover border rounded-lg transition-all flex flex-col ${
+        selected
+          ? 'border-accent ring-2 ring-accent/60'
+          : 'border-border'
+      }`}
+    >
+      {/* 16:9 Thumbnail + Hover Scrub + Quick Action Overlays */}
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={handleCardPrimaryClick}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onOpen(item, false);
+          }
+        }}
+        onMouseEnter={handleThumbMouseEnter}
+        onMouseMove={handleThumbMouseMove}
+        onMouseLeave={stopHoverPreview}
+        className="relative aspect-video w-full bg-canvas rounded-t-lg overflow-hidden text-left block cursor-pointer select-none"
       >
         {!thumbFailed ? (
           <img
@@ -88,17 +193,129 @@ export function MediaCard({
           </div>
         )}
 
-        {/* Duration badge (clips) or screenshot badge */}
+        {/* Lazy-loaded Hover Scrub Video Preview (clips only) */}
+        {hoverActive && item.media_type === 'clip' && (
+          <video
+            ref={videoRef}
+            src={streamSrc}
+            muted
+            playsInline
+            loop
+            preload="metadata"
+            onLoadedData={(e) => {
+              setVideoReady(true);
+              const v = e.currentTarget;
+              if (scrubRatio !== null && Number.isFinite(v.duration) && v.duration > 0) {
+                try {
+                  v.currentTime = scrubRatio * v.duration;
+                } catch {
+                  // ignore
+                }
+              }
+              v.play().catch(() => {});
+            }}
+            className={`absolute inset-0 w-full h-full object-cover pointer-events-none transition-opacity duration-150 ${
+              videoReady ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        )}
+
+        {/* Top-left: Discreet Multi-Select Checkbox (Owner only) */}
+        {isOwner && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSelect(item.id);
+            }}
+            title={selected ? 'Désélectionner (Ctrl+Clic)' : 'Sélectionner (Ctrl+Clic)'}
+            className={`absolute top-2 left-2 z-20 w-5 h-5 rounded border flex items-center justify-center transition-opacity ${
+              selected
+                ? 'bg-accent border-accent text-white opacity-100'
+                : selectionMode
+                  ? 'bg-black/70 border-zinc-400 text-transparent hover:border-white opacity-100'
+                  : 'bg-black/70 border-zinc-400/80 text-transparent hover:border-white opacity-0 group-hover/card:opacity-100'
+            }`}
+          >
+            <Check className="w-3.5 h-3.5 stroke-[3]" />
+          </button>
+        )}
+
+        {/* Top-right: Quick Favorite & Quick Delete (Owner) */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute top-2 right-2 z-20 flex items-center gap-1"
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleFavorite(item.id);
+            }}
+            title={item.is_favorite ? 'Retirer des favoris' : 'Ajouter aux favoris'}
+            className={`p-1.5 rounded-md bg-black/75 hover:bg-black/90 border border-white/10 transition-all ${
+              item.is_favorite
+                ? 'text-amber-400 opacity-100'
+                : 'text-zinc-200 hover:text-amber-300 opacity-0 group-hover/card:opacity-100'
+            }`}
+          >
+            <Star className={`w-3.5 h-3.5 ${item.is_favorite ? 'fill-amber-400' : ''}`} />
+          </button>
+
+          {isOwner && (
+            <button
+              type="button"
+              disabled={item.is_favorite}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (item.is_favorite) return;
+                onQuickDelete(item);
+              }}
+              title={
+                item.is_favorite
+                  ? 'Favori verrouillé : retirez des favoris pour supprimer'
+                  : 'Supprimer rapidement (annulable 5 s)'
+              }
+              className={`p-1.5 rounded-md bg-black/75 border border-white/10 transition-all opacity-0 group-hover/card:opacity-100 ${
+                item.is_favorite
+                  ? 'text-zinc-500 opacity-45 cursor-not-allowed'
+                  : 'text-zinc-200 hover:text-red-400 hover:bg-black/90'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* Bottom-left: Discreet Game Badge */}
+        {item.game_name && (
+          <span className="absolute bottom-2 left-2 z-10 inline-flex items-center gap-1 max-w-[65%] px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-zinc-200 pointer-events-none">
+            <Gamepad2 className="w-2.5 h-2.5 text-zinc-400 shrink-0" />
+            <span className="truncate">{item.game_name}</span>
+          </span>
+        )}
+
+        {/* Bottom-right: Duration badge (clips) or screenshot badge */}
         {item.media_type === 'clip' ? (
-          <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/85 text-[11px] font-medium text-zinc-100 tabular-nums">
+          <span className="absolute bottom-2 right-2 z-10 px-1.5 py-0.5 rounded bg-black/85 text-[11px] font-medium text-zinc-100 tabular-nums pointer-events-none">
             {formatDurationMs(item.duration_ms)}
           </span>
         ) : (
-          <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/85 text-[10px] font-medium text-zinc-200 uppercase">
+          <span className="absolute bottom-2 right-2 z-10 px-1.5 py-0.5 rounded bg-black/85 text-[10px] font-medium text-zinc-200 uppercase pointer-events-none">
             Capture
           </span>
         )}
-      </button>
+
+        {/* Hover Scrub Progress Bar */}
+        {hoverActive && item.media_type === 'clip' && (
+          <div className="absolute bottom-0 left-0 right-0 h-1 bg-white/20 z-20 pointer-events-none">
+            <div
+              className="h-full bg-accent transition-[width] duration-75"
+              style={{ width: `${Math.round((scrubRatio ?? 0) * 100)}%` }}
+            />
+          </div>
+        )}
+      </div>
 
       {/* Card Body */}
       <div className="p-2.5 flex-1 flex flex-col justify-between gap-2 relative">
@@ -106,7 +323,12 @@ export function MediaCard({
           <div className="flex items-start justify-between gap-1.5">
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
+                if (isOwner && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  onToggleSelect(item.id);
+                  return;
+                }
                 if (isOwner) {
                   setTitlePopoverOpen((v) => !v);
                   setAlbumPopoverOpen(false);
@@ -173,7 +395,10 @@ export function MediaCard({
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => onToggleFavorite(item.id)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleFavorite(item.id);
+              }}
               className={`p-1 rounded hover:bg-chrome transition-colors ${
                 item.is_favorite ? 'text-amber-400' : 'text-zinc-500 hover:text-zinc-200'
               }`}
@@ -186,7 +411,8 @@ export function MediaCard({
               <>
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.stopPropagation();
                     setAlbumPopoverOpen((v) => !v);
                     setTitlePopoverOpen(false);
                   }}
@@ -198,11 +424,14 @@ export function MediaCard({
 
                 <button
                   type="button"
-                  onClick={() => onCopyShareLink(item)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCopyShareLink(item);
+                  }}
                   className={`p-1 rounded hover:bg-chrome ${
                     item.share_token ? 'text-accent' : 'text-zinc-500 hover:text-zinc-200'
                   }`}
-                  title="Copier le lien de partage"
+                  title="Partager / Copier le lien public"
                 >
                   <Link2 className="w-3.5 h-3.5" />
                 </button>
@@ -210,7 +439,10 @@ export function MediaCard({
                 {isDesktop && item.media_type === 'clip' && (
                   <button
                     type="button"
-                    onClick={() => onOpen(item, true)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpen(item, true);
+                    }}
                     className="p-1 rounded text-zinc-500 hover:text-zinc-100 hover:bg-chrome"
                     title="Ouvrir l'éditeur"
                   >
@@ -228,6 +460,9 @@ export function MediaCard({
             initialTitle={item.title}
             keywords={keywords}
             onSave={(newTitle) => onRename(item.id, newTitle)}
+            onCreateKeyword={onCreateKeyword}
+            onRenameKeyword={onRenameKeyword}
+            onDeleteKeyword={onDeleteKeyword}
             onClose={() => setTitlePopoverOpen(false)}
           />
         )}

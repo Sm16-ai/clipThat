@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 
 use crate::encoder::{
     configure_hidden_command, encoder_hq_rate_args, encoder_name, encoder_preset_args,
+    BT709_COLOR_OUTPUT_ARGS, BT709_SETPARAMS_FILTER,
 };
 use crate::error::{CaptureError, CaptureResult};
 
@@ -185,6 +186,7 @@ pub fn build_edit_ffmpeg_args(
             chain.push_str(&format!(",setpts=PTS/{:.4}", speed));
         }
         let out_pad = if kept.len() == 1 {
+            chain.push_str(&format!(",{BT709_SETPARAMS_FILTER}"));
             "[vout]".to_string()
         } else {
             format!("[v{}]", idx)
@@ -196,7 +198,7 @@ pub fn build_edit_ffmpeg_args(
 
     if kept.len() > 1 {
         fc_parts.push(format!(
-            "{}concat=n={}:v=1:a=0[vout]",
+            "{}concat=n={}:v=1:a=0,{BT709_SETPARAMS_FILTER}[vout]",
             v_concat_inputs,
             kept.len()
         ));
@@ -354,6 +356,7 @@ pub fn build_edit_ffmpeg_args(
         args.extend(["-disposition:a:0".to_string(), "default".to_string()]);
     }
 
+    args.extend(BT709_COLOR_OUTPUT_ARGS.iter().map(|s| (*s).to_string()));
     args.extend([
         "-movflags".to_string(),
         "+faststart".to_string(),

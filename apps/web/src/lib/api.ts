@@ -225,6 +225,19 @@ export const api = {
     await request(`/api/media/${id}`, { method: 'DELETE' });
   },
 
+  deleteMediaKeepalive(id: string): void {
+    const headers = new Headers();
+    if (isTauri() && desktopToken) {
+      headers.set('Authorization', `Bearer ${desktopToken}`);
+    }
+    fetch(`${getApiBaseUrl()}/api/media/${id}`, {
+      method: 'DELETE',
+      headers,
+      credentials: isTauri() ? 'omit' : 'include',
+      keepalive: true,
+    }).catch(() => {});
+  },
+
   async toggleFavorite(id: string): Promise<boolean> {
     const res = await request<{ is_favorite: boolean }>(`/api/media/${id}/favorite`, {
       method: 'POST',
@@ -290,6 +303,13 @@ export const api = {
   async createKeyword(label: string): Promise<KeywordTag> {
     return await request<KeywordTag>('/api/keywords', {
       method: 'POST',
+      body: JSON.stringify({ label }),
+    });
+  },
+
+  async renameKeyword(id: string, label: string): Promise<KeywordTag> {
+    return await request<KeywordTag>(`/api/keywords/${id}`, {
+      method: 'PATCH',
       body: JSON.stringify({ label }),
     });
   },

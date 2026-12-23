@@ -1,5 +1,5 @@
-import { useMemo } from 'react';
-import { Eye, Search } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { CheckSquare, Eye, Hash, Search, Star, Trash2, X } from 'lucide-react';
 import { formatDateSeparatorLabel, getDateGroupKey } from '../lib/format';
 import type { Album, KeywordTag, MediaItem } from '../types/api';
 import { MediaCard } from './MediaCard';
@@ -8,6 +8,7 @@ export interface GridFilters {
   game: string;
   keyword: string;
   albumId: string;
+  favoritesOnly: boolean;
   search: string;
   sort: 'newest' | 'oldest' | 'largest';
 }
@@ -23,12 +24,22 @@ interface MediaGridProps {
   albums: Album[];
   myAlbums: Album[];
   filters: GridFilters;
+  selectedIds: Set<string>;
   onChangeFilters: (next: GridFilters) => void;
+  onToggleSelect: (id: string) => void;
+  onSelectAllVisible: (ids: string[]) => void;
+  onClearSelection: () => void;
+  onBulkApplyKeyword: (ids: string[], label: string) => Promise<void>;
+  onBulkDeleteSelected: (deletable: MediaItem[], protectedFavCount: number) => void;
   onOpenItem: (item: MediaItem, openEditor?: boolean) => void;
   onRename: (id: string, title: string) => Promise<void>;
   onToggleFavorite: (id: string) => Promise<void>;
+  onQuickDelete: (item: MediaItem) => void;
   onAssignAlbums: (mediaId: string, albumIds: string[]) => Promise<void>;
   onCopyShareLink: (item: MediaItem) => Promise<void>;
+  onCreateKeyword: (label: string) => Promise<void>;
+  onRenameKeyword: (id: string, label: string) => Promise<void>;
+  onDeleteKeyword: (id: string) => Promise<void>;
 }
 
 export function MediaGrid({
@@ -42,13 +53,26 @@ export function MediaGrid({
   albums,
   myAlbums,
   filters,
+  selectedIds,
   onChangeFilters,
+  onToggleSelect,
+  onSelectAllVisible,
+  onClearSelection,
+  onBulkApplyKeyword,
+  onBulkDeleteSelected,
   onOpenItem,
   onRename,
   onToggleFavorite,
+  onQuickDelete,
   onAssignAlbums,
   onCopyShareLink,
+  onCreateKeyword,
+  onRenameKeyword,
+  onDeleteKeyword,
 }: MediaGridProps) {
+  const [bulkKwOpen, setBulkKwOpen] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+
   const groups = useMemo(() => {
     const map = new Map<string, { label: string; game: string; items: MediaItem[] }>();
     for (const item of items) {
@@ -67,8 +91,32 @@ export function MediaGrid({
     return Array.from(map.entries());
   }, [items]);
 
+  const selectedItems = useMemo(
+    () => items.filter((it) => selectedIds.has(it.id)),
+    [items, selectedIds],
+  );
+  const deletableSelected = useMemo(
+    () => selectedItems.filter((it) => !it.is_favorite),
+    [selectedItems],
+  );
+  const protectedFavCount = selectedItems.length - deletableSelected.length;
+
+  const handleBulkKwClick = async (label: string) => {
+    if (selectedItems.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      await onBulkApplyKeyword(
+        selectedItems.map((i) => i.id),
+        label,
+      );
+      setBulkKwOpen(false);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   return (
-    <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+    <div className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
       {/* Compact Filter Bar */}
       <div className="px-4 py-2.5 bg-canvas border-b border-border flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex flex-wrap items-center gap-2">
@@ -78,6 +126,24 @@ export function MediaGrid({
               Bibliothèque de {otherDisplayName} • Lecture seule
             </span>
           )}
+
+          <button
+            type="button"
+            onClick={() =>
+              onChangeFilters({ ...filters, favoritesOnly: !filters.favoritesOnly })
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs transition-colors ${
+              filters.favoritesOnly
+                ? 'bg-amber-950/40 border-amber-600/70 text-amber-300 font-medium'
+                : 'bg-surface border-border text-zinc-300 hover:bg-surface-hover'
+            }`}
+            title="Afficher uniquement les favoris"
+          >
+            <Star
+              className={`w-3.5 h-3.5 ${filters.favoritesOnly ? 'fill-amber-400 text-amber-400' : ''}`}
+            />
+            Favoris
+          </button>
 
           <select
             value={filters.game}
@@ -152,7 +218,7 @@ export function MediaGrid({
       </div>
 
       {/* Main Chronological Grid with Horizontal Date Separators */}
-      <div className="flex-1 overflow-y-auto p-4 pb-20 md:pb-6 space-y-6">
+      <div className="flex-1 overflow-y-auto p-4 pb-24 space-y-6">
         {loading ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
             {Array.from({ length: 8 }).map((_, idx) => (
@@ -203,11 +269,18 @@ export function MediaGrid({
                     isDesktop={isDesktop}
                     keywords={keywords}
                     myAlbums={myAlbums}
+                    selected={selectedIds.has(item.id)}
+                    selectionMode={selectedIds.size > 0}
+                    onToggleSelect={onToggleSelect}
                     onOpen={onOpenItem}
                     onRename={onRename}
                     onToggleFavorite={onToggleFavorite}
+                    onQuickDelete={onQuickDelete}
                     onAssignAlbums={onAssignAlbums}
                     onCopyShareLink={onCopyShareLink}
+                    onCreateKeyword={onCreateKeyword}
+                    onRenameKeyword={onRenameKeyword}
+                    onDeleteKeyword={onDeleteKeyword}
                   />
                 ))}
               </div>
@@ -215,6 +288,103 @@ export function MediaGrid({
           ))
         )}
       </div>
+
+      {/* Floating Multi-Selection Action Bar */}
+      {isOwner && selectedItems.length > 0 && (
+        <div className="fixed bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-40 max-w-[95vw]">
+          <div className="relative bg-chrome/95 backdrop-blur-md border border-border rounded-xl px-3.5 py-2 shadow-2xl flex items-center gap-2.5 text-xs">
+            <span className="font-semibold text-zinc-100 tabular-nums whitespace-nowrap">
+              {selectedItems.length} sélectionné{selectedItems.length > 1 ? 's' : ''}
+            </span>
+
+            <div className="h-4 w-px bg-border" />
+
+            <button
+              type="button"
+              onClick={() => onSelectAllVisible(items.map((i) => i.id))}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-zinc-300 hover:text-white hover:bg-surface-hover whitespace-nowrap"
+              title="Sélectionner tous les éléments visibles"
+            >
+              <CheckSquare className="w-3.5 h-3.5" />
+              Tout
+            </button>
+
+            <div className="relative">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setBulkKwOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-surface hover:bg-surface-hover border border-border text-zinc-200 whitespace-nowrap"
+              >
+                <Hash className="w-3.5 h-3.5 text-accent" />
+                Mots-clés
+              </button>
+
+              {bulkKwOpen && (
+                <div className="absolute bottom-full left-0 mb-2 w-64 bg-chrome border border-border rounded-lg p-2.5 shadow-xl space-y-2">
+                  <div className="text-[11px] font-medium text-zinc-400">
+                    Ajouter un mot-clé aux {selectedItems.length} clips
+                  </div>
+                  {keywords.length === 0 ? (
+                    <p className="text-[11px] text-zinc-500">Aucun mot-clé configuré.</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-1 max-h-40 overflow-y-auto">
+                      {keywords.map((kw) => (
+                        <button
+                          key={kw.id}
+                          type="button"
+                          disabled={bulkBusy}
+                          onClick={() => handleBulkKwClick(kw.label)}
+                          className="px-2 py-1 rounded bg-surface hover:bg-accent-subtle border border-border hover:border-accent text-[11px] text-zinc-200"
+                        >
+                          + {kw.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={deletableSelected.length === 0}
+              onClick={() => {
+                setBulkKwOpen(false);
+                onBulkDeleteSelected(deletableSelected, protectedFavCount);
+              }}
+              title={
+                deletableSelected.length === 0
+                  ? 'Tous les éléments sélectionnés sont en favori (verrouillés)'
+                  : protectedFavCount > 0
+                    ? `Supprimer ${deletableSelected.length} élément(s) (${protectedFavCount} favori(s) protégé(s))`
+                    : `Supprimer ${deletableSelected.length} élément(s)`
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-red-950/60 hover:bg-red-900/70 disabled:opacity-40 disabled:cursor-not-allowed border border-red-800/70 text-red-200 whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Supprimer ({deletableSelected.length})
+              {protectedFavCount > 0 && (
+                <span className="text-[10px] text-amber-300">
+                  • {protectedFavCount}★ protégé{protectedFavCount > 1 ? 's' : ''}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBulkKwOpen(false);
+                onClearSelection();
+              }}
+              className="p-1 rounded-md text-zinc-400 hover:text-white hover:bg-surface-hover"
+              title="Annuler la sélection"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

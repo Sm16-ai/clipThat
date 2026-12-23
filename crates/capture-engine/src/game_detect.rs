@@ -55,19 +55,50 @@ pub fn resolve_game_name(
         "rocketleague.exe" => Some("Rocket League"),
         "valorant-win64-shipping.exe" => Some("VALORANT"),
         "cs2.exe" => Some("Counter-Strike 2"),
+        "csgo.exe" => Some("Counter-Strike"),
         "fortniteclient-win64-shipping.exe" => Some("Fortnite"),
         "league of legends.exe" => Some("League of Legends"),
         "r5apex.exe" => Some("Apex Legends"),
         "overwatch.exe" => Some("Overwatch 2"),
         "javaw.exe" | "minecraft.windows.exe" => Some("Minecraft"),
-        "gta5.exe" | "fivem_b2699_gtaprocess.exe" => Some("Grand Theft Auto V"),
-        "rainbowSix.exe" | "rainbowsix.exe" => Some("Rainbow Six Siege"),
+        "gta5.exe" | "gta5_enhanced.exe" => Some("Grand Theft Auto V"),
+        "rdr2.exe" => Some("Red Dead Redemption 2"),
+        "rainbowsix.exe" | "rainbowsix_vulkan.exe" | "rainbowsix_dx11.exe" => {
+            Some("Rainbow Six Siege")
+        }
         "cod.exe" => Some("Call of Duty"),
         "eldenring.exe" => Some("Elden Ring"),
         "cyberpunk2077.exe" => Some("Cyberpunk 2077"),
         "destiny2.exe" => Some("Destiny 2"),
         "pubg.exe" | "tslgame.exe" => Some("PUBG"),
         "marvel-win64-shipping.exe" => Some("Marvel Rivals"),
+        "bf2042.exe" => Some("Battlefield 2042"),
+        "bf1.exe" => Some("Battlefield 1"),
+        "bfv.exe" => Some("Battlefield V"),
+        "deadbydaylight-win64-shipping.exe" => Some("Dead by Daylight"),
+        "rustclient.exe" => Some("Rust"),
+        "escapefromtarkov.exe" => Some("Escape from Tarkov"),
+        "forzahorizon5.exe" => Some("Forza Horizon 5"),
+        "fc24.exe" => Some("EA SPORTS FC 24"),
+        "fc25.exe" => Some("EA SPORTS FC 25"),
+        "helldivers2.exe" => Some("HELLDIVERS 2"),
+        "lethal company.exe" => Some("Lethal Company"),
+        "bg3.exe" | "bg3_dx11.exe" => Some("Baldur's Gate 3"),
+        "dota2.exe" => Some("Dota 2"),
+        "discovery.exe" => Some("THE FINALS"),
+        "trackmania.exe" => Some("Trackmania"),
+        "osu!.exe" => Some("osu!"),
+        "geometrydash.exe" => Some("Geometry Dash"),
+        "palworld-win64-shipping.exe" => Some("Palworld"),
+        "valheim.exe" => Some("Valheim"),
+        "phasmophobia.exe" => Some("Phasmophobia"),
+        "fallguys_client_game.exe" => Some("Fall Guys"),
+        "project8.exe" | "deadlock.exe" => Some("Deadlock"),
+        "rematch-win64-shipping.exe" => Some("Rematch"),
+        "pioneergame.exe" => Some("ARC Raiders"),
+        _ if exe_lower.starts_with("fivem") && exe_lower.contains("gtaprocess") => {
+            Some("Grand Theft Auto V")
+        }
         _ => None,
     };
 
@@ -75,16 +106,90 @@ pub fn resolve_game_name(
         return name.to_string();
     }
 
-    let clean_title = window_title.trim();
-    if !clean_title.is_empty() && clean_title.len() <= 64 {
-        return clean_title.to_string();
+    if let Some(cleaned_title) = clean_window_title(window_title) {
+        return cleaned_title;
     }
 
-    exe_name
-        .strip_suffix(".exe")
-        .or_else(|| exe_name.strip_suffix(".EXE"))
-        .unwrap_or(exe_name)
-        .to_string()
+    let humanized = humanize_exe_name(exe_name);
+    if !humanized.is_empty() {
+        return humanized;
+    }
+
+    "Jeu inconnu".to_string()
+}
+
+fn clean_window_title(window_title: &str) -> Option<String> {
+    let trimmed = window_title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_lowercase();
+    if lowered == "unrealwindow" || lowered == "unitywndclass" || lowered == "directx" {
+        return None;
+    }
+    // Strip trailing technical info in parentheses, e.g. "Rocket League (64-bit, DX11, Cooked)"
+    let base = if let Some(idx) = trimmed.find(" (") {
+        let paren = &trimmed[idx..].to_lowercase();
+        if paren.contains("64-bit")
+            || paren.contains("32-bit")
+            || paren.contains("dx11")
+            || paren.contains("dx12")
+            || paren.contains("vulkan")
+            || paren.contains("cooked")
+        {
+            trimmed[..idx].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if !base.is_empty() && base.len() <= 50 {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
+fn humanize_exe_name(exe_name: &str) -> String {
+    let mut s = exe_name.trim().to_string();
+    for suffix in [
+        ".exe",
+        ".EXE",
+        "-win64-shipping",
+        "-Win64-Shipping",
+        "-win64",
+        "-Win64",
+        "_win64",
+        "_Win64",
+        "_x64",
+        "x64",
+        "Client",
+        "client",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            if !stripped.trim().is_empty() {
+                s = stripped.to_string();
+            }
+        }
+    }
+    let replaced = s.replace(['_', '-'], " ");
+    let mut out = String::with_capacity(replaced.len() + 8);
+    let chars: Vec<char> = replaced.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if i > 0 {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            let split_camel = ch.is_uppercase()
+                && (prev.is_lowercase()
+                    || (prev.is_uppercase() && next.map(|n| n.is_lowercase()).unwrap_or(false)));
+            if split_camel && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(windows)]
@@ -288,4 +393,31 @@ pub fn find_process_pid_by_name(target_exe: &str) -> Option<u32> {
 #[cfg(not(windows))]
 pub fn find_process_pid_by_name(_target_exe: &str) -> Option<u32> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_builtin_and_fallback_game_names_cleanly() {
+        let empty = HashMap::new();
+        assert_eq!(
+            resolve_game_name("RocketLeague.exe", "Rocket League (64-bit, DX11, Cooked)", &empty),
+            "Rocket League"
+        );
+        assert_eq!(
+            resolve_game_name("VALORANT-Win64-Shipping.exe", "VALORANT  ", &empty),
+            "VALORANT"
+        );
+        assert_eq!(
+            resolve_game_name("SomeNewGame-Win64-Shipping.exe", "", &empty),
+            "Some New Game"
+        );
+        assert_eq!(
+            resolve_game_name("UnknownGame.exe", "My Indie Game (64-bit, DX12)", &empty),
+            "My Indie Game"
+        );
+        assert_eq!(resolve_game_name("", "", &empty), "Jeu inconnu");
+    }
 }

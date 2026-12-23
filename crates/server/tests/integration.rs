@@ -328,6 +328,11 @@ async fn strict_owner_permissions_streaming_reactions_comments_and_share() {
     )
     .unwrap();
     assert!(og_html.contains("og:video"));
+    assert!(og_html.contains("og:video:secure_url"));
+    assert!(og_html.contains("og:video:type"));
+    assert!(og_html.contains("og:url"));
+    assert!(og_html.contains("og:image:width"));
+    assert!(og_html.contains("twitter:player:stream"));
     assert!(og_html.contains("og:image"));
     assert!(og_html.contains("Double Flip Reset"));
 
@@ -379,4 +384,78 @@ async fn change_password_works() {
 
     // New password works
     let _new_tok = login_desktop(&app, "Sm16", "NewSuperPassword99!", "10.0.0.10").await;
+}
+
+#[tokio::test]
+async fn keywords_crud_including_rename_and_owner_isolation() {
+    let (app, _drive, _dir) = setup_test_app().await;
+    let sm16_token = login_desktop(&app, "Sm16", "Sm16Password123", "10.0.0.21").await;
+    let tm26_token = login_desktop(&app, "Tm26", "Tm26Password123", "10.0.0.22").await;
+
+    // Create two keywords
+    let create_req = |label: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/keywords")
+            .header("authorization", format!("Bearer {sm16_token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "label": label }).to_string()))
+            .unwrap()
+    };
+    let resp1 = app.clone().oneshot(create_req("Ceiling Shot")).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let kw1_id = json_body(resp1).await["id"].as_str().unwrap().to_string();
+
+    let resp2 = app.clone().oneshot(create_req("Breezi")).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+
+    // Tm26 cannot rename Sm16's keyword -> 403
+    let forbidden_rename = Request::builder()
+        .method(Method::PATCH)
+        .uri(format!("/api/keywords/{kw1_id}"))
+        .header("authorization", format!("Bearer {tm26_token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "label": "Hacked" }).to_string()))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(forbidden_rename).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Duplicate rename -> 409 Conflict
+    let dup_rename = Request::builder()
+        .method(Method::PATCH)
+        .uri(format!("/api/keywords/{kw1_id}"))
+        .header("authorization", format!("Bearer {sm16_token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "label": "Breezi" }).to_string()))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(dup_rename).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+
+    // Owner rename succeeds -> 200
+    let ok_rename = Request::builder()
+        .method(Method::PATCH)
+        .uri(format!("/api/keywords/{kw1_id}"))
+        .header("authorization", format!("Bearer {sm16_token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "label": "Ceiling Pinch" }).to_string()))
+        .unwrap();
+    let ok_resp = app.clone().oneshot(ok_rename).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(json_body(ok_resp).await["label"], "Ceiling Pinch");
+
+    // Delete succeeds -> 200
+    let del_req = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/api/keywords/{kw1_id}"))
+        .header("authorization", format!("Bearer {sm16_token}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(del_req).await.unwrap().status(),
+        StatusCode::OK
+    );
 }

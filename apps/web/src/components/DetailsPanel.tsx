@@ -7,12 +7,18 @@ import {
   Hash,
   Link2,
   Link2Off,
+  Lock,
+  Pencil,
+  Plus,
   Send,
+  Settings2,
   Star,
   Trash2,
+  X,
 } from 'lucide-react';
-import { resolveMediaUrl } from '../lib/api';
+import { formatError, resolveMediaUrl } from '../lib/api';
 import { formatBytes, formatShortDate, formatTimestamp } from '../lib/format';
+import { hasKeywordInTitle, toggleKeywordInTitle } from '../lib/keywords';
 import {
   ALLOWED_REACTIONS,
   type Album,
@@ -38,6 +44,9 @@ interface DetailsPanelProps {
   onCreateShare: (mediaId: string) => Promise<string | null>;
   onRevokeShare: (mediaId: string) => Promise<void>;
   onDeleteMedia: (mediaId: string) => Promise<void>;
+  onCreateKeyword: (label: string) => Promise<void>;
+  onRenameKeyword: (id: string, label: string) => Promise<void>;
+  onDeleteKeyword: (id: string) => Promise<void>;
 }
 
 export function DetailsPanel({
@@ -56,24 +65,61 @@ export function DetailsPanel({
   onCreateShare,
   onRevokeShare,
   onDeleteMedia,
+  onCreateKeyword,
+  onRenameKeyword,
+  onDeleteKeyword,
 }: DetailsPanelProps) {
   const [title, setTitle] = useState(item.title);
   const [commentBody, setCommentBody] = useState('');
   const [copiedMsg, setCopiedMsg] = useState(false);
   const [savingTitle, setSavingTitle] = useState(false);
+  const [managingKeywords, setManagingKeywords] = useState(false);
+  const [newKwLabel, setNewKwLabel] = useState('');
+  const [editingKwId, setEditingKwId] = useState<string | null>(null);
+  const [editingKwLabel, setEditingKwLabel] = useState('');
+  const [kwBusy, setKwBusy] = useState(false);
+  const [kwError, setKwError] = useState<string | null>(null);
 
   React.useEffect(() => {
     setTitle(item.title);
   }, [item.id, item.title]);
 
-  const appendKeyword = (label: string) => {
-    setTitle((prev) => {
-      const trimmed = prev.trim();
-      if (!trimmed) return label;
-      const parts = trimmed.split(/\s+/);
-      if (parts.some((p) => p.toLowerCase() === label.toLowerCase())) return trimmed;
-      return `${trimmed} ${label}`;
-    });
+  const handleToggleKeyword = (label: string) => {
+    setTitle((prev) => toggleKeywordInTitle(prev, label));
+  };
+
+  const handleCreateKw = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newKwLabel.trim();
+    if (!trimmed) return;
+    setKwError(null);
+    setKwBusy(true);
+    try {
+      await onCreateKeyword(trimmed);
+      setNewKwLabel('');
+    } catch (err) {
+      setKwError(formatError(err, 'Erreur ajout mot-clé'));
+    } finally {
+      setKwBusy(false);
+    }
+  };
+
+  const handleRenameKw = async (id: string) => {
+    const trimmed = editingKwLabel.trim();
+    if (!trimmed) {
+      setEditingKwId(null);
+      return;
+    }
+    setKwError(null);
+    setKwBusy(true);
+    try {
+      await onRenameKeyword(id, trimmed);
+      setEditingKwId(null);
+    } catch (err) {
+      setKwError(formatError(err, 'Erreur renommage mot-clé'));
+    } finally {
+      setKwBusy(false);
+    }
   };
 
   const handleSaveTitle = async (e: React.FormEvent) => {
@@ -121,39 +167,173 @@ export function DetailsPanel({
           Titre
         </label>
         {isOwner ? (
-          <form onSubmit={handleSaveTitle} className="space-y-2">
-            <div className="flex gap-1.5">
-              <input
-                type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                className="flex-1 min-w-0 bg-canvas border border-border rounded-md px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-zinc-500"
-              />
-              <button
-                type="submit"
-                disabled={savingTitle || title.trim() === item.title}
-                className="px-2.5 py-1.5 rounded-md bg-accent hover:bg-accent-hover disabled:opacity-40 text-white"
-                title="Enregistrer le titre"
-              >
-                <Check className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            {keywords.length > 0 && (
-              <div className="flex flex-wrap gap-1">
-                {keywords.map((kw) => (
+          <div className="space-y-2">
+            <form onSubmit={handleSaveTitle} className="space-y-2">
+              <div className="flex gap-1.5">
+                <div className="relative flex-1 min-w-0">
+                  <input
+                    type="text"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    className="w-full bg-canvas border border-border rounded-md pl-2.5 pr-7 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-zinc-500"
+                  />
+                  {title.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setTitle('')}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-zinc-500 hover:text-zinc-200 hover:bg-surface-hover"
+                      title="Vider le champ"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingTitle || !title.trim() || title.trim() === item.title}
+                  className="px-2.5 py-1.5 rounded-md bg-accent hover:bg-accent-hover disabled:opacity-40 text-white"
+                  title="Enregistrer le titre"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {keywords.map((kw) => {
+                  const active = hasKeywordInTitle(title, kw.label);
+                  return (
+                    <button
+                      key={kw.id}
+                      type="button"
+                      onClick={() => handleToggleKeyword(kw.label)}
+                      className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded border text-[11px] transition-colors ${
+                        active
+                          ? 'bg-accent-subtle border-accent text-zinc-100 font-medium'
+                          : 'bg-canvas hover:bg-surface-hover border-border text-zinc-300'
+                      }`}
+                      title={active ? `Retirer « ${kw.label} »` : `Ajouter « ${kw.label} »`}
+                    >
+                      <Hash className="w-2.5 h-2.5 text-zinc-500" />
+                      {kw.label}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManagingKeywords((v) => !v);
+                    setKwError(null);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] transition-colors ${
+                    managingKeywords
+                      ? 'bg-surface-hover border-zinc-500 text-zinc-100'
+                      : 'bg-canvas hover:bg-surface-hover border-dashed border-border text-zinc-400 hover:text-zinc-200'
+                  }`}
+                  title="Gérer les mots-clés rapides"
+                >
+                  <Settings2 className="w-2.5 h-2.5" />
+                  Gérer
+                </button>
+              </div>
+            </form>
+
+            {managingKeywords && (
+              <div className="bg-canvas border border-border rounded-md p-2 space-y-2">
+                <form onSubmit={handleCreateKw} className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={newKwLabel}
+                    onChange={(e) => setNewKwLabel(e.target.value)}
+                    placeholder="Nouveau mot-clé..."
+                    maxLength={40}
+                    className="flex-1 min-w-0 bg-surface border border-border rounded px-2 py-1 text-[11px] text-zinc-100 focus:outline-none focus:border-zinc-500"
+                  />
                   <button
-                    key={kw.id}
-                    type="button"
-                    onClick={() => appendKeyword(kw.label)}
-                    className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded bg-canvas hover:bg-surface-hover border border-border text-[11px] text-zinc-300"
+                    type="submit"
+                    disabled={kwBusy || !newKwLabel.trim()}
+                    className="px-2 py-1 rounded bg-accent hover:bg-accent-hover disabled:opacity-50 text-white"
+                    title="Ajouter"
                   >
-                    <Hash className="w-2.5 h-2.5 text-zinc-500" />
-                    {kw.label}
+                    <Plus className="w-3 h-3" />
                   </button>
-                ))}
+                </form>
+                {kwError && <p className="text-[11px] text-red-400">{kwError}</p>}
+                {keywords.length > 0 && (
+                  <div className="max-h-32 overflow-y-auto space-y-1">
+                    {keywords.map((kw) => (
+                      <div
+                        key={kw.id}
+                        className="flex items-center justify-between gap-1 px-1.5 py-1 rounded bg-surface border border-border/70 text-[11px]"
+                      >
+                        {editingKwId === kw.id ? (
+                          <>
+                            <input
+                              type="text"
+                              value={editingKwLabel}
+                              onChange={(e) => setEditingKwLabel(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleRenameKw(kw.id);
+                                }
+                                if (e.key === 'Escape') setEditingKwId(null);
+                              }}
+                              autoFocus
+                              maxLength={40}
+                              className="flex-1 min-w-0 bg-canvas border border-border rounded px-1.5 py-0.5 text-[11px] text-zinc-100"
+                            />
+                            <button
+                              type="button"
+                              disabled={kwBusy}
+                              onClick={() => handleRenameKw(kw.id)}
+                              className="p-0.5 text-emerald-400"
+                              title="Valider"
+                            >
+                              <Check className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingKwId(null)}
+                              className="p-0.5 text-zinc-500 hover:text-zinc-200"
+                              title="Annuler"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <span className="truncate text-zinc-300">{kw.label}</span>
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingKwId(kw.id);
+                                  setEditingKwLabel(kw.label);
+                                  setKwError(null);
+                                }}
+                                className="p-0.5 text-zinc-500 hover:text-zinc-200"
+                                title="Renommer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={kwBusy}
+                                onClick={() => onDeleteKeyword(kw.id)}
+                                className="p-0.5 text-zinc-500 hover:text-red-400"
+                                title="Supprimer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
-          </form>
+          </div>
         ) : (
           <p className="text-sm font-medium text-zinc-100">{item.title}</p>
         )}
@@ -348,20 +528,36 @@ export function DetailsPanel({
         </div>
       </div>
 
-      {/* Delete Media (Owner only) */}
+      {/* Delete Media (Owner only, locked while favorite) */}
       {isOwner && (
         <div className="pt-3 border-t border-border">
           <button
             type="button"
+            disabled={item.is_favorite}
             onClick={() => {
+              if (item.is_favorite) return;
               if (window.confirm(`Supprimer définitivement « ${item.title} » de Google Drive ?`)) {
                 onDeleteMedia(item.id);
               }
             }}
-            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-canvas hover:bg-red-950/50 border border-border hover:border-red-900 text-xs text-zinc-400 hover:text-red-300"
+            title={
+              item.is_favorite
+                ? 'Clip favori verrouillé : retirez des favoris pour supprimer'
+                : 'Supprimer définitivement de Google Drive'
+            }
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-canvas hover:bg-red-950/50 disabled:hover:bg-canvas disabled:opacity-50 disabled:cursor-not-allowed border border-border hover:border-red-900 disabled:hover:border-border text-xs text-zinc-400 hover:text-red-300 disabled:hover:text-zinc-400"
           >
-            <Trash2 className="w-3.5 h-3.5" />
-            Supprimer définitivement
+            {item.is_favorite ? (
+              <>
+                <Lock className="w-3.5 h-3.5 text-amber-400" />
+                Retirez des favoris pour supprimer
+              </>
+            ) : (
+              <>
+                <Trash2 className="w-3.5 h-3.5" />
+                Supprimer définitivement
+              </>
+            )}
           </button>
         </div>
       )}

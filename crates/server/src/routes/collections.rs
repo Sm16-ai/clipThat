@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 use shared::{
     Album, AppBootstrapResponse, CreateAlbumRequest, CreateKeywordRequest, KeywordTag,
-    LibraryCounts, RenameAlbumRequest,
+    LibraryCounts, RenameAlbumRequest, RenameKeywordRequest,
 };
 use uuid::Uuid;
 
@@ -335,6 +335,55 @@ pub async fn create_keyword(
         label: label.to_string(),
         sort_order,
         created_at: now,
+    }))
+}
+
+pub async fn rename_keyword(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(keyword_id): Path<String>,
+    Json(req): Json<RenameKeywordRequest>,
+) -> ApiResult<Json<KeywordTag>> {
+    let label = req.label.trim();
+    if label.is_empty() || label.len() > 40 {
+        return Err(ApiError::BadRequest(
+            "Le mot-clé doit contenir entre 1 et 40 caractères.".to_string(),
+        ));
+    }
+
+    let row: Option<(String, i32, String)> = sqlx::query_as(
+        "SELECT owner_id, sort_order, created_at FROM user_keywords WHERE id = ?",
+    )
+    .bind(&keyword_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((owner_id, sort_order, created_at)) = row else {
+        return Err(ApiError::NotFound("Mot-clé introuvable.".to_string()));
+    };
+    if owner_id != auth.profile.id {
+        return Err(ApiError::Forbidden(
+            "Vous ne pouvez pas modifier un mot-clé de l'autre profil.".to_string(),
+        ));
+    }
+
+    sqlx::query("UPDATE user_keywords SET label = ? WHERE id = ?")
+        .bind(label)
+        .bind(&keyword_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(db_err) if db_err.is_unique_violation() => {
+                ApiError::Conflict("Ce mot-clé existe déjà.".to_string())
+            }
+            other => ApiError::Database(other),
+        })?;
+
+    Ok(Json(KeywordTag {
+        id: keyword_id,
+        owner_id,
+        label: label.to_string(),
+        sort_order,
+        created_at,
     }))
 }
 

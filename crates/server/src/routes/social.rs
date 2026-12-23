@@ -1,5 +1,6 @@
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{Html, Response};
 use axum::Json;
 use chrono::Utc;
@@ -239,7 +240,8 @@ pub async fn create_share_link(
         (new_token, now)
     };
 
-    let public_url = format!("{}/s/{}", state.config.public_base_url, token);
+    let base = state.config.public_base_url.trim_end_matches('/');
+    let public_url = format!("{base}/s/{token}");
     Ok(Json(ShareLinkResponse {
         share: Some(ShareLink {
             token,
@@ -307,12 +309,18 @@ pub async fn public_share_page(
         return Err(ApiError::NotFound("Lien de partage introuvable ou révoqué.".to_string()));
     };
 
-    let base = &state.config.public_base_url;
+    let base = state.config.public_base_url.trim_end_matches('/');
+    let page_url = format!("{base}/s/{token}");
     let stream_url = format!("{base}/s/{token}/stream");
     let thumb_url = format!("{base}/s/{token}/thumbnail");
     let safe_title = escape_html(&title);
     let safe_game = escape_html(&game_name);
     let safe_owner = escape_html(&owner_name);
+    let safe_desc = if game_name.trim().is_empty() {
+        format!("Partagé par {safe_owner}")
+    } else {
+        format!("{safe_game} • Partagé par {safe_owner}")
+    };
     let w = if width > 0 { width } else { 1920 };
     let h = if height > 0 { height } else { 1080 };
 
@@ -320,16 +328,29 @@ pub async fn public_share_page(
         format!(
             r#"<meta property="og:type" content="video.other" />
     <meta property="og:video" content="{stream_url}" />
+    <meta property="og:video:url" content="{stream_url}" />
     <meta property="og:video:secure_url" content="{stream_url}" />
     <meta property="og:video:type" content="video/mp4" />
     <meta property="og:video:width" content="{w}" />
     <meta property="og:video:height" content="{h}" />
-    <meta name="twitter:card" content="player" />"#
+    <meta name="twitter:card" content="player" />
+    <meta name="twitter:title" content="{safe_title}" />
+    <meta name="twitter:description" content="{safe_desc}" />
+    <meta name="twitter:image" content="{thumb_url}" />
+    <meta name="twitter:player" content="{stream_url}" />
+    <meta name="twitter:player:stream" content="{stream_url}" />
+    <meta name="twitter:player:stream:content_type" content="video/mp4" />
+    <meta name="twitter:player:width" content="{w}" />
+    <meta name="twitter:player:height" content="{h}" />"#
         )
     } else {
-        r#"<meta property="og:type" content="website" />
-    <meta name="twitter:card" content="summary_large_image" />"#
-            .to_string()
+        format!(
+            r#"<meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="{safe_title}" />
+    <meta name="twitter:description" content="{safe_desc}" />
+    <meta name="twitter:image" content="{thumb_url}" />"#
+        )
     };
 
     let body_media = if media_type == "clip" {
@@ -347,9 +368,13 @@ pub async fn public_share_page(
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{safe_title} — {safe_owner} Clip That</title>
+    <meta property="og:site_name" content="{safe_owner} Clip That" />
+    <meta property="og:url" content="{page_url}" />
     <meta property="og:title" content="{safe_title}" />
-    <meta property="og:description" content="{safe_game} • Partagé par {safe_owner}" />
+    <meta property="og:description" content="{safe_desc}" />
     <meta property="og:image" content="{thumb_url}" />
+    <meta property="og:image:width" content="{w}" />
+    <meta property="og:image:height" content="{h}" />
     {og_extra}
     <style>
       body {{ margin: 0; background: #0B0B0D; color: #F4F4F5; font-family: Inter, system-ui, sans-serif; display: flex; flex-direction: column; min-height: 100vh; align-items: center; justify-content: center; padding: 24px; }}
@@ -407,5 +432,10 @@ pub async fn public_share_thumbnail(
     let Some((media_id,)) = row else {
         return Err(ApiError::NotFound("Lien de partage introuvable ou révoqué.".to_string()));
     };
-    serve_thumbnail_by_media_id(&state, &media_id).await
+    let mut resp = serve_thumbnail_by_media_id(&state, &media_id).await?;
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    Ok(resp)
 }

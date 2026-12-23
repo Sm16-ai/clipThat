@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Camera, Download, Film, RefreshCw, Settings, Users, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Camera, Download, Film, RefreshCw, RotateCcw, Settings, Users, X } from 'lucide-react';
 import type { Update } from '@tauri-apps/plugin-updater';
 import {
   api,
@@ -9,6 +9,7 @@ import {
   normalizeReleaseServerUrl,
   setDesktopConnection,
 } from './lib/api';
+import { appendKeywordToTitle } from './lib/keywords';
 import { desktop, isTauri } from './lib/platform';
 import type {
   AppBootstrapResponse,
@@ -34,9 +35,17 @@ const DEFAULT_FILTERS: GridFilters = {
   game: '',
   keyword: '',
   albumId: '',
+  favoritesOnly: false,
   search: '',
   sort: 'newest',
 };
+
+interface PendingDeleteBatch {
+  batchId: string;
+  mediaIds: string[];
+  label: string;
+  timerId: number;
+}
 
 export default function App() {
   const isDesktop = isTauri();
@@ -57,6 +66,9 @@ export default function App() {
   const [loadingItems, setLoadingItems] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [pendingDeletes, setPendingDeletes] = useState<PendingDeleteBatch[]>([]);
+  const pendingDeletesRef = useRef<PendingDeleteBatch[]>([]);
   const [openModal, setOpenModal] = useState<{
     mediaId: string;
     initialTab: 'details' | 'editor';
@@ -219,7 +231,7 @@ export default function App() {
           : currentNav.view.kind === 'screenshots'
             ? 'screenshot'
             : undefined;
-      const favoritesOnly = currentNav.view.kind === 'favorites';
+      const favoritesOnly = currentNav.view.kind === 'favorites' || filters.favoritesOnly;
       const albumId =
         currentNav.view.kind === 'album'
           ? currentNav.view.albumId
@@ -244,6 +256,41 @@ export default function App() {
   useEffect(() => {
     refreshMedia();
   }, [refreshMedia]);
+
+  // Clear multi-selection when switching library section or sidebar view
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [currentNav.section, currentNav.view]);
+
+  // Flush any pending 5s undo-deletes if user closes/leaves the page before timer fires
+  useEffect(() => {
+    const flushPendingOnUnload = () => {
+      for (const batch of pendingDeletesRef.current) {
+        window.clearTimeout(batch.timerId);
+        for (const id of batch.mediaIds) {
+          api.deleteMediaKeepalive(id);
+        }
+      }
+      pendingDeletesRef.current = [];
+    };
+    window.addEventListener('beforeunload', flushPendingOnUnload);
+    return () => {
+      window.removeEventListener('beforeunload', flushPendingOnUnload);
+    };
+  }, []);
+
+  const pendingDeleteIdSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const batch of pendingDeletes) {
+      for (const id of batch.mediaIds) s.add(id);
+    }
+    return s;
+  }, [pendingDeletes]);
+
+  const visibleItems = useMemo(
+    () => items.filter((it) => !pendingDeleteIdSet.has(it.id)),
+    [items, pendingDeleteIdSet],
+  );
 
   const handleLogin = async (username: string, password: string, serverUrl: string) => {
     const cleanUrl = serverUrl.trim();
@@ -301,8 +348,98 @@ export default function App() {
       setItems((prev) =>
         prev.map((it) => (it.id === item.id ? { ...it, share_token: link.token } : it)),
       );
-      showNotice('Lien de partage copié.');
+      showNotice(`Lien copié : ${link.public_url}`);
     }
+  };
+
+  const scheduleUndoableDelete = useCallback(
+    (targets: MediaItem[], protectedFavCount = 0) => {
+      const deletable = targets.filter((t) => !t.is_favorite);
+      if (deletable.length === 0) {
+        showNotice('Clip favori verrouillé : retirez des favoris pour supprimer.');
+        return;
+      }
+
+      const mediaIds = deletable.map((d) => d.id);
+      const batchId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const baseLabel =
+        mediaIds.length === 1 ? 'Clip supprimé' : `${mediaIds.length} clips supprimés`;
+      const label =
+        protectedFavCount > 0
+          ? `${baseLabel} (${protectedFavCount} favori${protectedFavCount > 1 ? 's' : ''} protégé${protectedFavCount > 1 ? 's' : ''})`
+          : baseLabel;
+
+      setOpenModal((cur) => (cur && mediaIds.includes(cur.mediaId) ? null : cur));
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of mediaIds) next.delete(id);
+        return next;
+      });
+
+      const timerId = window.setTimeout(async () => {
+        pendingDeletesRef.current = pendingDeletesRef.current.filter((b) => b.batchId !== batchId);
+        setPendingDeletes((prev) => prev.filter((b) => b.batchId !== batchId));
+
+        const results = await Promise.allSettled(mediaIds.map((id) => api.deleteMedia(id)));
+        const succeededIds = new Set<string>();
+        results.forEach((res, idx) => {
+          if (res.status === 'fulfilled') succeededIds.add(mediaIds[idx]);
+        });
+        if (succeededIds.size > 0) {
+          setItems((prev) => prev.filter((it) => !succeededIds.has(it.id)));
+          loadBootstrap().catch(() => {});
+        }
+        if (succeededIds.size < mediaIds.length) {
+          showNotice('Certains éléments n’ont pas pu être supprimés.');
+        }
+      }, 5000);
+
+      const batch: PendingDeleteBatch = { batchId, mediaIds, label, timerId };
+      pendingDeletesRef.current = [...pendingDeletesRef.current, batch];
+      setPendingDeletes((prev) => [...prev, batch]);
+    },
+    [loadBootstrap, showNotice],
+  );
+
+  const handleUndoDelete = (batchId: string) => {
+    const found = pendingDeletesRef.current.find((b) => b.batchId === batchId);
+    if (!found) return;
+    window.clearTimeout(found.timerId);
+    pendingDeletesRef.current = pendingDeletesRef.current.filter((b) => b.batchId !== batchId);
+    setPendingDeletes((prev) => prev.filter((b) => b.batchId !== batchId));
+    showNotice('Suppression annulée.');
+  };
+
+  const handleToggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleBulkApplyKeyword = async (ids: string[], label: string) => {
+    const targets = items.filter((it) => ids.includes(it.id));
+    let updatedCount = 0;
+    const updatedMap = new Map<string, MediaItem>();
+    await Promise.all(
+      targets.map(async (it) => {
+        const nextTitle = appendKeywordToTitle(it.title, label);
+        if (nextTitle === it.title) return;
+        const updated = await api.updateMedia(it.id, { title: nextTitle });
+        updatedMap.set(it.id, updated);
+        updatedCount += 1;
+      }),
+    );
+    if (updatedMap.size > 0) {
+      setItems((prev) => prev.map((it) => updatedMap.get(it.id) ?? it));
+    }
+    showNotice(
+      updatedCount > 0
+        ? `Mot-clé « ${label} » appliqué à ${updatedCount} élément${updatedCount > 1 ? 's' : ''}.`
+        : `Mot-clé « ${label} » déjà présent sur la sélection.`,
+    );
   };
 
   const handleCreateAlbum = async (name: string) => {
@@ -325,6 +462,11 @@ export default function App() {
 
   const handleCreateKeyword = async (label: string) => {
     await api.createKeyword(label);
+    await loadBootstrap();
+  };
+
+  const handleRenameKeyword = async (id: string, label: string) => {
+    await api.renameKeyword(id, label);
     await loadBootstrap();
   };
 
@@ -490,11 +632,12 @@ export default function App() {
           <KeywordsManager
             keywords={bootstrap.my_keywords}
             onCreate={handleCreateKeyword}
+            onRename={handleRenameKeyword}
             onDelete={handleDeleteKeyword}
           />
         ) : (
           <MediaGrid
-            items={items}
+            items={visibleItems}
             loading={loadingItems}
             isOwner={!isOther}
             otherDisplayName={bootstrap.user.other_display_name}
@@ -504,7 +647,15 @@ export default function App() {
             albums={activeAlbums}
             myAlbums={bootstrap.my_albums}
             filters={filters}
+            selectedIds={selectedIds}
             onChangeFilters={setFilters}
+            onToggleSelect={handleToggleSelect}
+            onSelectAllVisible={(ids) => setSelectedIds(new Set(ids))}
+            onClearSelection={() => setSelectedIds(new Set())}
+            onBulkApplyKeyword={handleBulkApplyKeyword}
+            onBulkDeleteSelected={(deletable, protectedFavCount) =>
+              scheduleUndoableDelete(deletable, protectedFavCount)
+            }
             onOpenItem={(item, openEditor) => {
               setOpenModal({
                 mediaId: item.id,
@@ -513,8 +664,12 @@ export default function App() {
             }}
             onRename={handleRename}
             onToggleFavorite={handleToggleFavorite}
+            onQuickDelete={(item) => scheduleUndoableDelete([item], 0)}
             onAssignAlbums={handleAssignAlbums}
             onCopyShareLink={handleCopyShareLink}
+            onCreateKeyword={handleCreateKeyword}
+            onRenameKeyword={handleRenameKeyword}
+            onDeleteKeyword={handleDeleteKeyword}
           />
         )}
       </div>
@@ -567,18 +722,38 @@ export default function App() {
         </button>
       </nav>
 
-      {/* Subtle status notice */}
-      {toast && (
-        <div className="fixed bottom-16 md:bottom-4 right-4 z-50 bg-chrome border border-border rounded-md px-3 py-2 text-xs text-zinc-200">
-          {toast}
+      {/* Status notices & Undo Delete Toasts (5 s) */}
+      {(toast || pendingDeletes.length > 0) && (
+        <div className="fixed bottom-16 md:bottom-4 right-4 z-50 flex flex-col items-end gap-2 max-w-[92vw]">
+          {pendingDeletes.map((batch) => (
+            <div
+              key={batch.batchId}
+              className="bg-chrome border border-border rounded-lg px-3.5 py-2.5 shadow-xl flex items-center gap-3 text-xs text-zinc-100"
+            >
+              <span>{batch.label}</span>
+              <button
+                type="button"
+                onClick={() => handleUndoDelete(batch.batchId)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-accent hover:bg-accent-hover text-white font-semibold transition-colors"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Annuler
+              </button>
+            </div>
+          ))}
+          {toast && (
+            <div className="bg-chrome border border-border rounded-md px-3 py-2 text-xs text-zinc-200 shadow-lg">
+              {toast}
+            </div>
+          )}
         </div>
       )}
 
       {/* Full-Frame Medal-Style Media Modal & Visual Editor */}
       {openModal &&
         (() => {
-          const idx = items.findIndex((i) => i.id === openModal.mediaId);
-          const activeItem = idx >= 0 ? items[idx] : null;
+          const idx = visibleItems.findIndex((i) => i.id === openModal.mediaId);
+          const activeItem = idx >= 0 ? visibleItems[idx] : null;
           if (!activeItem) return null;
           return (
             <MediaModal
@@ -588,18 +763,18 @@ export default function App() {
               isDesktop={isDesktop}
               initialTab={openModal.initialTab}
               hasPrev={idx > 0}
-              hasNext={idx < items.length - 1}
+              hasNext={idx < visibleItems.length - 1}
               keywords={bootstrap.my_keywords}
               myAlbums={bootstrap.my_albums}
               onClose={() => setOpenModal(null)}
               onPrev={() => {
                 if (idx > 0) {
-                  setOpenModal({ mediaId: items[idx - 1].id, initialTab: 'details' });
+                  setOpenModal({ mediaId: visibleItems[idx - 1].id, initialTab: 'details' });
                 }
               }}
               onNext={() => {
-                if (idx < items.length - 1) {
-                  setOpenModal({ mediaId: items[idx + 1].id, initialTab: 'details' });
+                if (idx < visibleItems.length - 1) {
+                  setOpenModal({ mediaId: visibleItems[idx + 1].id, initialTab: 'details' });
                 }
               }}
               onItemUpdated={(updated) => {
@@ -610,6 +785,9 @@ export default function App() {
                 loadBootstrap().catch(() => {});
                 showNotice('Média supprimé.');
               }}
+              onCreateKeyword={handleCreateKeyword}
+              onRenameKeyword={handleRenameKeyword}
+              onDeleteKeyword={handleDeleteKeyword}
             />
           );
         })()}
