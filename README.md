@@ -35,16 +35,6 @@ Application privée et ultra-légère de capture, gestion et édition de clips d
 
 ## 2. Configuration `.env` & Autorisation Drive initiale
 
-1. Copiez `.env.example` en `.env` à la racine du projet :
-   ```bash
-   cp .env.example .env
-   ```
-2. Renseignez :
-   - `PUBLIC_BASE_URL` (ex. `https://clips.votre-domaine.fr`)
-   - `COOKIE_SECURE=true` en HTTPS (`false` uniquement en local HTTP)
-   - `APP_SECRET` (chaîne aléatoire de 64 caractères : `openssl rand -hex 32`)
-   - `SM16_INITIAL_PASSWORD` et `TM26_INITIAL_PASSWORD`
-   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `GOOGLE_DRIVE_FOLDER_ID`
 3. Démarrez le serveur, connectez-vous sur le site avec `Sm16` ou `Tm26`, ouvrez **Paramètres → Google Drive** et cliquez sur **Connecter Google Drive**.
 4. Autorisez l'accès avec le compte 5 To : le serveur stocke immédiatement le `refresh_token` chiffré en **AES-256-GCM** dans SQLite (`/data/clipthat.db`) et renouvelle les access tokens automatiquement.
 
